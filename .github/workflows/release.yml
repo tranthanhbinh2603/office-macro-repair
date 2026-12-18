@@ -48,7 +48,7 @@ jobs:
       - name: Cài Nuitka
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "nuitka>=4.0" zstandard
+          python -m pip install "nuitka>=4.0" zstandard olefile
 
       - name: Smoke test trên source (dựng file docm-đổi-đuôi giả rồi sửa lại)
         shell: python
@@ -143,6 +143,60 @@ jobs:
               after = {p: (os.path.getmtime(p), os.path.getsize(p))
                        for p in (out_docx, out_docm)}
               assert before == after, "chạy lần 2 đã ghi lại file (phải idempotent)"
+
+              # xlsm: file sạch (không m0yv) phải giữ nguyên, không bị chuyển thành xlsx
+              xlsm_dir = os.path.join(work, "xlsm_clean")
+              os.makedirs(xlsm_dir, exist_ok=True)
+              clean_xlsm = os.path.join(xlsm_dir, "clean.xlsm")
+              with zipfile.ZipFile(clean_xlsm, "w", zipfile.ZIP_DEFLATED) as z:
+                  z.writestr("[Content_Types].xml",
+                             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                             f'<Types xmlns="{NS_CT}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                             '<Default Extension="xml" ContentType="application/xml"/>'
+                             '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/>'
+                             '</Types>')
+                  z.writestr("_rels/.rels",
+                             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                             f'<Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+                  z.writestr("xl/workbook.xml",
+                             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                             '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets/></workbook>')
+              h_before = open(clean_xlsm, "rb").read()
+              cp3 = subprocess.run([sys.executable, "docx_macro_repair.py", xlsm_dir],
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace")
+              print(cp3.stdout)
+              assert cp3.returncode == 0, cp3.returncode
+              assert os.path.isfile(clean_xlsm), "xlsm sạch bị đổi tên/xoá"
+              assert not os.path.exists(os.path.join(xlsm_dir, "clean.xlsx")), "xlsm sạch bị chuyển thành xlsx"
+              assert open(clean_xlsm, "rb").read() == h_before, "xlsm sạch bị sửa"
+
+              # xlsm chỉ có payload m0yv -> chuyển thành xlsx
+              bad_dir = os.path.join(work, "xlsm_m0yv")
+              os.makedirs(bad_dir, exist_ok=True)
+              bad_xlsm = os.path.join(bad_dir, "bad.xlsm")
+              with zipfile.ZipFile(bad_xlsm, "w", zipfile.ZIP_DEFLATED) as z:
+                  z.writestr("[Content_Types].xml",
+                             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                             f'<Types xmlns="{NS_CT}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                             '<Default Extension="xml" ContentType="application/xml"/>'
+                             '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/>'
+                             '<Override PartName="/xl/customXml/customXml1.xml" ContentType="application/xml"/></Types>')
+                  z.writestr("_rels/.rels",
+                             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                             f'<Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+                  z.writestr("xl/workbook.xml",
+                             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                             '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets/></workbook>')
+                  z.writestr("xl/_rels/workbook.xml.rels",
+                             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                             f'<Relationships xmlns="{NS_REL}"><Relationship Id="rIdCustom1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="customXml/customXml1.xml"/></Relationships>')
+                  z.writestr("xl/customXml/customXml1.xml", b"<upm>" + b"QUJD" * 20000 + b"</upm>")
+              cp4 = subprocess.run([sys.executable, "docx_macro_repair.py", bad_dir],
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace")
+              print(cp4.stdout)
+              assert cp4.returncode == 0, cp4.returncode
+              assert os.path.isfile(os.path.join(bad_dir, "bad.xlsx")), "xlsm m0yv-only phải ra xlsx"
+              assert not os.path.exists(bad_xlsm), "xlsm m0yv-only phải xoá file gốc"
               print("SMOKE TEST OK")
           finally:
               shutil.rmtree(work, ignore_errors=True)
@@ -162,6 +216,7 @@ jobs:
             --windows-file-version=${{ steps.ver.outputs.version }}.0 `
             --windows-product-version=${{ steps.ver.outputs.version }}.0 `
             --windows-file-description="Docx Macro Repair - docm/doc to docx converter" `
+            --include-package=olefile `
             --include-windows-runtime-dlls=no `
             --assume-yes-for-downloads `
             --output-filename="${{ env.EXE_NAME }}" `
@@ -226,11 +281,12 @@ jobs:
 
             ### Làm gì
             - `.docx` bị đổi đuôi từ `.docm` mà chưa gỡ sạch → dựng lại thành `.docx` sạch, ghi đè tại chỗ
-            - `.docm` → `.docx` (xoá file `.docm` gốc)
+            - `.docm` chỉ chứa macro m0yv → `.docx` (xoá file `.docm` gốc); `.docm` có VBA thật kèm m0yv → chỉ bỏ phần m0yv, giữ nguyên macro thật và đuôi `.docm`
+            - `.xlsm` có VBA thật kèm m0yv → chỉ bỏ payload/code m0yv, giữ macro thật và đuôi `.xlsm`; `.xlsm` chỉ có m0yv → `.xlsx`
             - `.doc` nhị phân → convert qua Word (macro bị disable tuyệt đối); `.doc` thực chất là OOXML → dựng lại
             - `.rtf`, `.dotx`, `.dotm`, `.pdf`, `.xlsx`… → bỏ qua
 
-            Chỉ `word/document.xml` được giữ nguyên byte-for-byte: text, bảng, style, ảnh, header/footer không đổi.
+            Chỉ `word/document.xml` được giữ nguyên byte-for-byte: text, bảng, style, ảnh, header/footer không đổi. Với VBA thật bị chèn code m0yv, tool gỡ block độc hại (kể cả chèn ở cuối file), nén lại module VBA và dựng lại vbaProject.bin.
 
             ### Build
             - commit `${{ github.sha }}`

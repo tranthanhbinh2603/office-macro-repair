@@ -10,7 +10,9 @@ Phần lớn file gặp lỗi này không hỏng nội dung: chúng chỉ bị *
 mà phần thực thi (VBA, ribbon callback, payload nhúng) vẫn còn nằm trong file. Word thấy
 `[Content_Types].xml` khai báo main part là `macroEnabled` nhưng đuôi file lại là `.docx` → từ chối mở.
 
-Tool dựng lại đúng package đó thành `.docx` thật và bỏ phần thực thi, **giữ nguyên toàn bộ nội dung**.
+Tool dựng lại đúng package đó thành `.docx`/`.xlsx` thật và bỏ phần thực thi, **giữ nguyên toàn bộ nội dung**.
+Với file có VBA thật bị nhiễm m0yv (`.docm`/`.xlsm`), tool chỉ bỏ payload và code m0yv chèn vào
+module, **giữ nguyên VBA thật và giữ nguyên đuôi `.docm`/`.xlsm`**.
 
 ## Tải về
 
@@ -27,12 +29,17 @@ https://github.com/<owner>/<repo>/releases/latest/download/Docx-Macro-Repair.exe
 
 | Gặp | Kết quả |
 |---|---|
-| `.docx` bị đổi đuôi từ `.docm` mà chưa gỡ sạch | dựng lại thành `.docx` sạch, **ghi đè tại chỗ, giữ nguyên tên file** |
-| `.docm` (macro-enabled thật) | dựng lại thành `.docx`, xoá file `.docm` gốc |
+| `.docx` bị đổi đuôi từ `.docm` mà chưa gỡ sạch | dựng lại thành `.docx` sạch, **ghi đè tại chỗ, giữ nguyên tên file**; nếu có VBA thật + m0yv thì giữ VBA thật và đổi sang `.docm` |
+| `.docm` chỉ chứa macro m0yv | dựng lại thành `.docx`, xoá file `.docm` gốc |
+| `.docm` có VBA thật kèm m0yv | chỉ bỏ payload/code m0yv, **giữ VBA thật**, giữ đuôi `.docm` |
+| `.docm` có VBA thật, không có dấu hiệu m0yv | giữ nguyên, không đụng tới |
+| `.xlsm` có VBA thật kèm m0yv | chỉ bỏ payload/code m0yv, **giữ VBA thật**, giữ đuôi `.xlsm` |
+| `.xlsm` chỉ có macro m0yv | bỏ toàn bộ macro, dựng lại thành `.xlsx`, xoá file `.xlsm` gốc |
+| `.xlsm` không có dấu hiệu m0yv | giữ nguyên, không chuyển thành `.xlsx` |
 | `.doc` mà thực chất là package OOXML (docm/docx đổi đuôi) | dựng lại thành `.docx`, xoá file `.doc` gốc |
 | `.doc` nhị phân (OLE/CFB) | convert qua Word COM với `AutomationSecurity = 3` (macro bị disable tuyệt đối) |
 | `.docx` đã sạch | không đụng tới |
-| `.rtf`, `.dotx`, `.dotm`, `.pdf`, `.xlsx`… | **bỏ qua hoàn toàn** |
+| `.rtf`, `.dotx`, `.dotm`, `.pdf`, `.xlsx`… | **bỏ qua hoàn toàn** (kể cả khi truyền trực tiếp 1 file) |
 | file 1,5 KB chỉ có `drs/` (stub không có `word/document.xml`) | báo `FILE RỖNG, không sửa` |
 
 Mặc định: **quét cả folder con**, **không tạo thư mục sao lưu**, ghi đè tại chỗ (atomic).
@@ -81,18 +88,31 @@ Exit code `0` khi không có file lỗi, `1` khi có file lỗi.
 
 ## Cơ chế sửa
 
-Bỏ khỏi package:
+Bỏ khỏi package (khi không có VBA thật hoặc chỉ bỏ phần m0yv):
 
-- `word/vbaProject.bin`, `word/vbaData.xml`
-- `customUI/*` (ribbon `onLoad` gọi macro)
-- `customXml/*` chứa blob base64 / `<pcpp>` / > 256 KB (mẫu đã gặp: 1.032.397 B shellcode)
+- `word/vbaProject.bin`, `word/vbaData.xml` (hoặc `xl/vbaProject.bin` với `.xlsm`)
+- `customUI/*` (ribbon `onLoad` gọi macro — với VBA thật chỉ bỏ customUI m0yv)
+- `customXml/*` / `xl/customXml/*` chứa payload m0yv dạng `<tag>base64 rất lớn</tag>`
+  (mẫu đã gặp: 1.032.395 B → 774.288 B shellcode/BMP); customXml hợp lệ khác được giữ
 - `_xmlsignatures/*`, `word/webextensions/*`
 - `w:attachedTemplate` trong `word/settings.xml`
 - mọi relationship trỏ tới các part trên, và relationship/`Override` trỏ tới part **không còn tồn tại**
   (file bị gỡ dở bằng tay)
 
-Sửa: main content-type trong `[Content_Types].xml` →
-`application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml`.
+Với `.docm`/`.xlsm` có VBA thật bị chèn code m0yv (kể cả chèn vào cuối file):
+
+- giải nén MS-OVBA từng module, bỏ block comment/khai báo API `VirtualAlloc`/`VirtualProtect`/
+  `RtlMoveMemory`/`CreateThread`, hằng `MEM_COMMIT`/`PAGE_*`, `Sub <tên ngẫu nhiên>()` đọc
+  `CustomXMLParts` + `MSXML2.DOMDocument` và các dòng gọi `<tên ngẫu nhiên>` được chèn vào
+  procedure gốc;
+- giữ nguyên code VBA thật còn lại; nếu module không còn code thật nào (project chỉ là m0yv)
+  thì bỏ toàn bộ project như trường hợp không có VBA thật;
+- nén lại module MS-OVBA, cập nhật `MODULEOFFSET` trong `VBA/dir`, dựng lại CFB
+  `vbaProject.bin` (bỏ performance cache cũ và mọi byte lạ nối thêm sau CFB).
+
+Sửa: main content-type trong `[Content_Types].xml` → `document.main+xml` (hoặc
+`spreadsheetml.sheet.main+xml` cho `.xlsx`); với `.docm`/`.xlsm` giữ VBA thật thì giữ
+`macroEnabled.main+xml`.
 
 Giữ nguyên: `word/document.xml` **không đổi một byte nào** → text, bảng, style, ảnh, header/footer,
 section, page setup y nguyên. `word/embeddings/*` và `word/activeX/*` cũng được giữ (được tham chiếu
@@ -105,6 +125,7 @@ Chạy lại lần 2 không ghi gì (idempotent). Hỗ trợ Unicode/tiếng Vi�
 ## Giới hạn
 
 - `.doc` nhị phân cần Word cài trên máy; không có Word thì báo lỗi rõ, không sửa bừa.
+- File `.xlsx` (không có macro) bỏ qua; chỉ xử lý `.xlsm`.
 - File mã hoá bằng mật khẩu: không xử lý (báo rõ), phải mở bằng Word rồi Save As.
 - File stub chỉ có `drs/e2oDoc.xml` + `drs/downrev.xml`: **không có `word/document.xml`, không có text**
   → không có gì để phục hồi, phải xin lại file gốc từ người gửi.
@@ -130,12 +151,13 @@ Không có file văn phòng mẫu, không có binary build trong repo (`.gitigno
 Local (Windows, Python 3.14+):
 
 ```powershell
-python -m pip install -U nuitka zstandard
+python -m pip install -U nuitka zstandard olefile
 python -m nuitka --standalone --onefile --zig --enable-plugin=tk-inter `
   --windows-console-mode=attach --windows-icon-from-ico=assets/app.ico `
   --windows-company-name=BINH --windows-product-name="Docx Macro Repair" `
-  --windows-file-version=1.2.0.0 --windows-product-version=1.2.0.0 `
+  --windows-file-version=1.3.0.0 --windows-product-version=1.3.0.0 `
   --windows-file-description="Docx Macro Repair - docm/doc to docx converter" `
+  --include-package=olefile `
   --include-windows-runtime-dlls=no --assume-yes-for-downloads `
   --output-filename="Docx-Macro-Repair.exe" --output-dir=build docx_macro_repair.py
 ```
@@ -164,3 +186,6 @@ Nếu không đổi version, release hiện tại chỉ bị thay file EXE bằn
 - `.dotx` không bị chạm; không tạo `_quarantine_docx` khi không bật `--backup`.
 - File stub: hash không đổi sau khi chạy.
 - Chạy lần 2 trên cùng folder: không file nào bị ghi lại.
+- `.xlsm` thật (có VBA thật) bị m0yv: sau sửa vẫn là `.xlsm`, còn `xl/vbaProject.bin` với module thật, payload/code m0yv bị bỏ; mở Excel chạy thử macro thật cho kết quả đúng.
+- `.docm` có VBA thật + m0yv: giữ đuôi `.docm` và VBA thật, chỉ bỏ payload/code m0yv (kể cả block chèn ở cuối module); `.docm` có VBA thật nhưng không có m0yv được giữ nguyên.
+- VBA module stream hoặc `vbaProject.bin` có byte lạ nối phía sau: dựng lại CFB/stream để bỏ phần dư.
