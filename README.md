@@ -48,6 +48,8 @@ Mặc định: **quét toàn bộ ổ đĩa cố định/removable nếu không 
 **không tạo thư mục sao lưu** (chỉ backup khi có `--quarantine DIR`), ghi đè tại chỗ (atomic),
 luôn convert `.doc`/`.xls` nhị phân qua Word/Excel/TextMaker/PlanMaker nếu có, nếu không có thì fallback thuần Python (chạy được trong WinPE không cần Office lẫn PowerShell), và luôn in log.
 
+File đã sạch (`.docx`, `.xlsm`, `.docm` lành…) chỉ được đếm vào `sạch N` ở dòng tổng kết, **không in từng dòng** để log gọn khi quét thư mục lớn.
+
 ## Dùng
 
 **CLI** (chỉ chạy bằng dòng lệnh):
@@ -149,7 +151,7 @@ python -m pip install -U nuitka zstandard olefile xlrd openpyxl msdoc2docx
 python -m nuitka --standalone --onefile --zig `
   --windows-console-mode=force --windows-icon-from-ico=assets/app.ico `
   --windows-company-name=BINH --windows-product-name="Office Macro Repair" `
-  --windows-file-version=1.5.2.0 --windows-product-version=1.5.2.0 `
+  --windows-file-version=1.5.3.0 --windows-product-version=1.5.3.0 `
   --windows-file-description="Office Macro Repair - Word/Excel macro cleaner" `
   --include-package=olefile --include-package=doc2docx `
   --include-package=xlrd --include-package=openpyxl --include-package=et_xmlfile `

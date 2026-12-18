@@ -72,7 +72,7 @@ except Exception:
 # định danh ứng dụng (CI đọc 2 hằng số này để build + đặt tag release)
 # --------------------------------------------------------------------------- #
 APP_NAME = "Office Macro Repair"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 
 # --------------------------------------------------------------------------- #
 # hằng số định dạng
@@ -2968,18 +2968,9 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
         return
 
     if f.kind == "clean":
-        if f.family == "excel" and f.ext == ".xlsm":
-            stats.clean += 1
-            log(f"{rel}: đã là xlsm sạch — giữ nguyên", "skip")
-            return
-        if f.ext == WORD_EXT_OUT:
-            stats.clean += 1
-            log(f"{rel}: đã là docx sạch", "skip")
-            return
-        if f.family == "word":
-            stats.clean += 1
-            log(f"{rel}: {f.ext} sạch — giữ nguyên", "skip")
-            return
+        # file sạch (docx/xlsx/xlsm/docm lành): chỉ đếm vào dòng tổng kết, không in từng file
+        stats.clean += 1
+        return
 
     keep_macros = bool(f.m0yv and f.legit_vba)
     if keep_macros:
