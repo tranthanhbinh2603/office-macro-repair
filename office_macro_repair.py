@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-docx_macro_repair.py — xử lý .docx/.docm/.doc (Word) và .xlsm (Excel), tất cả đều ra file sạch:
+office_macro_repair.py — xử lý .docx/.docm/.doc (Word) và .xlsm (Excel), tất cả đều ra file sạch:
 
   1. .docm nếu chỉ chứa macro m0yv -> dựng lại thành .docx (bỏ hết macro), xoá file .docm gốc.
      .docm có VBA thật kèm m0yv -> chỉ bỏ phần m0yv (payload customXml/customUI + code chèn
@@ -30,10 +30,10 @@ và chỉ cảnh báo.
 Đường dẫn Unicode/tiếng Việt nhiều khoảng cách, path > 260 ký tự (\\\\?\\ prefix).
 
 CLI:
-  python docx_macro_repair.py [PATH ...] [--no-backup] [--dry-run] [--no-recursive]
-                             [--no-word] [--quarantine DIR] [--inspect] [--quiet] [--gui]
+  python office_macro_repair.py [PATH ...] [--no-backup] [--dry-run] [--no-recursive]
+                                [--no-word] [--quarantine DIR] [--inspect] [--quiet]
 
-Không truyền PATH -> mở GUI.
+Không truyền PATH -> in hướng dẫn và trả exit code 2.
 """
 
 from __future__ import annotations
@@ -50,7 +50,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import traceback
 import zipfile
 from dataclasses import dataclass, field
 from typing import Iterable, List, Optional, Tuple
@@ -65,8 +64,8 @@ except Exception:
 # --------------------------------------------------------------------------- #
 # định danh ứng dụng (CI đọc 2 hằng số này để build + đặt tag release)
 # --------------------------------------------------------------------------- #
-APP_NAME = "Docx Macro Repair"
-APP_VERSION = "1.3.0"
+APP_NAME = "Office Macro Repair"
+APP_VERSION = "1.4.0"
 
 # --------------------------------------------------------------------------- #
 # hằng số định dạng
@@ -162,9 +161,8 @@ def unique_path(path: str) -> str:
 # log
 # --------------------------------------------------------------------------- #
 class Log:
-    def __init__(self, quiet: bool = False, sink=None):
+    def __init__(self, quiet: bool = False):
         self.quiet = quiet
-        self.sink = sink
         self.lines: List[str] = []
         self.lock = threading.Lock()
 
@@ -176,11 +174,6 @@ class Log:
             if not self.quiet:
                 try:
                     print(line, flush=True)
-                except Exception:
-                    pass
-            if self.sink:
-                try:
-                    self.sink(line)
                 except Exception:
                     pass
 
@@ -1728,95 +1721,6 @@ def scan_roots(roots: List[str], *, recursive: bool, backup: bool, qdir: Optiona
 
 
 # --------------------------------------------------------------------------- #
-# GUI
-# --------------------------------------------------------------------------- #
-def run_gui() -> int:
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
-
-    root = tk.Tk()
-    root.title(f"{APP_NAME} v{APP_VERSION} — docm -> docx")
-    root.geometry("900x560")
-    root.minsize(760, 460)
-
-    try:
-        root.iconbitmap(default="")
-    except Exception:
-        pass
-
-    frm = ttk.Frame(root, padding=8)
-    frm.pack(fill="x")
-
-    ttk.Label(frm, text="Folder:").grid(row=0, column=0, sticky="w")
-    path_var = tk.StringVar(value=os.getcwd())
-    ent = ttk.Entry(frm, textvariable=path_var)
-    ent.grid(row=0, column=1, columnspan=3, sticky="ew", padx=6)
-
-    def browse():
-        d = filedialog.askdirectory(title="Chọn folder cần quét")
-        if d:
-            path_var.set(d)
-
-    ttk.Button(frm, text="Chọn...", command=browse).grid(row=0, column=4, sticky="e")
-    frm.columnconfigure(1, weight=1)
-
-    opt = ttk.Frame(root, padding=(8, 0, 8, 8))
-    opt.pack(fill="x")
-    bak_var = tk.BooleanVar(value=False)
-    ttk.Checkbutton(opt, text="Sao lưu bản gốc (_quarantine_docx)", variable=bak_var).pack(side="left")
-
-    out = tk.Text(root, height=24, wrap="none", font=("Consolas", 9))
-    out.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-    sb = ttk.Scrollbar(out, orient="vertical", command=out.yview)
-    out.configure(yscrollcommand=sb.set)
-    sb.place(relx=1.0, rely=0.0, relheight=1.0, anchor="ne")
-
-    status = tk.StringVar(value="sẵn sàng")
-    ttk.Label(root, textvariable=status, padding=(8, 0, 8, 8), anchor="w").pack(fill="x")
-
-    running = {"flag": False}
-
-    def log_sink(line: str) -> None:
-        root.after(0, lambda: (out.insert("end", line + "\n"), out.see("end")))
-
-    def worker(path: str, bak: bool) -> None:
-        log = Log(quiet=True, sink=log_sink)
-        try:
-            st = scan_roots([path], recursive=True, backup=bak, qdir=None,
-                            allow_word=True, dry_run=False, log=log)
-            msg = st.line()
-        except Exception:
-            log_sink("LỖI: " + traceback.format_exc())
-            msg = "lỗi"
-        finally:
-            running["flag"] = False
-            root.after(0, lambda: (status.set(msg), btn.configure(state="normal")))
-
-    def start() -> None:
-        if running["flag"]:
-            return
-        p = path_var.get().strip()
-        if not p or not os.path.exists(hp(p)):
-            messagebox.showerror("Lỗi", "Folder không tồn tại")
-            return
-        running["flag"] = True
-        btn.configure(state="disabled")
-        out.delete("1.0", "end")
-        status.set("đang chạy...")
-        t = threading.Thread(target=worker, args=(p, bak_var.get()), daemon=True)
-        t.start()
-
-    btns = ttk.Frame(root, padding=(8, 0, 8, 8))
-    btns.pack(fill="x")
-    btn = ttk.Button(btns, text="Chạy", command=start)
-    btn.pack(side="right")
-    ttk.Button(btns, text="Thoát", command=root.destroy).pack(side="right", padx=6)
-
-    root.mainloop()
-    return 0
-
-
-# --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
 def report_file(path: str, log: Log) -> None:
@@ -1833,7 +1737,8 @@ def report_file(path: str, log: Log) -> None:
             names = zf.namelist()
             main = None
             if "[Content_Types].xml" in names:
-                main = _main_part_ct(zf.read("[Content_Types].xml"))
+                mp = "xl/workbook.xml" if any(n.lower() == "xl/workbook.xml" for n in names) else "word/document.xml"
+                main = _main_part_ct(zf.read("[Content_Types].xml"), mp)
             log(f"    main content-type: {main}")
             for i in zf.infolist():
                 log(f"    {i.file_size:>10}  {i.filename}")
@@ -1850,7 +1755,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ap = argparse.ArgumentParser(
         description="Chuyển .docm/.doc -> .docx và xử lý m0yv trong .docx/.docm/.xlsm (giữ VBA thật nếu có)")
-    ap.add_argument("paths", nargs="*", help="folder hoặc file (mặc định: mở GUI)")
+    ap.add_argument("paths", nargs="*", help="folder hoặc file cần xử lý")
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
     ap.add_argument("--no-backup", action="store_true", help="không sao lưu bản gốc (mặc định)")
     ap.add_argument("--backup", action="store_true", help="sao lưu bản gốc vào _quarantine_docx")
@@ -1860,7 +1765,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="chỉ liệt kê, không ghi")
     ap.add_argument("--inspect", action="store_true", help="chỉ in cấu trúc file (chẩn đoán), không sửa")
     ap.add_argument("--quiet", action="store_true")
-    ap.add_argument("--gui", action="store_true", help="mở giao diện")
     args = ap.parse_args(argv)
 
     if args.inspect:
@@ -1871,8 +1775,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             report_file(p, log)
         return 0
 
-    if args.gui or not args.paths:
-        return run_gui()
+    if not args.paths:
+        ap.print_help(sys.stderr)
+        return 2
 
     log = Log(quiet=args.quiet)
     st = scan_roots(args.paths, recursive=not args.no_recursive,

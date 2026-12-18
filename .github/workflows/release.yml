@@ -1,9 +1,9 @@
 name: Build EXE và phát hành
 
 # Mỗi lần push lên main: build lại EXE, cập nhật release của version hiện tại
-# (APP_VERSION trong docx_macro_repair.py) và luôn đánh dấu là "Latest".
+# (APP_VERSION trong office_macro_repair.py) và luôn đánh dấu là "Latest".
 # Link tải cố định, luôn trỏ bản mới nhất:
-#   https://github.com/<owner>/<repo>/releases/latest/download/Docx-Macro-Repair.exe
+#   https://github.com/<owner>/<repo>/releases/latest/download/Office-Macro-Repair.exe
 
 on:
   push:
@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  EXE_NAME: Docx-Macro-Repair.exe
+  EXE_NAME: Office-Macro-Repair.exe
 
 jobs:
   build:
@@ -38,8 +38,8 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $m = Select-String -Path docx_macro_repair.py -Pattern '^APP_VERSION\s*=\s*"([^"]+)"'
-          if (-not $m) { throw 'Không tìm thấy APP_VERSION trong docx_macro_repair.py' }
+          $m = Select-String -Path office_macro_repair.py -Pattern '^APP_VERSION\s*=\s*"([^"]+)"'
+          if (-not $m) { throw 'Không tìm thấy APP_VERSION trong office_macro_repair.py' }
           $v = $m.Matches[0].Groups[1].Value
           if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "APP_VERSION không hợp lệ: $v" }
           "version=$v" >> $env:GITHUB_OUTPUT
@@ -111,7 +111,7 @@ jobs:
               make_pkg(docx_path)
               make_pkg(docm_path)
 
-              cp = subprocess.run([sys.executable, "docx_macro_repair.py", src],
+              cp = subprocess.run([sys.executable, "office_macro_repair.py", src],
                                   capture_output=True, text=True, encoding="utf-8",
                                   errors="replace")
               print(cp.stdout)
@@ -136,7 +136,7 @@ jobs:
               # lần 2: idempotent, không ghi gì
               before = {p: (os.path.getmtime(p), os.path.getsize(p))
                         for p in (out_docx, out_docm)}
-              cp2 = subprocess.run([sys.executable, "docx_macro_repair.py", src],
+              cp2 = subprocess.run([sys.executable, "office_macro_repair.py", src],
                                    capture_output=True, text=True, encoding="utf-8",
                                    errors="replace")
               assert cp2.returncode == 0
@@ -162,7 +162,7 @@ jobs:
                              '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                              '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets/></workbook>')
               h_before = open(clean_xlsm, "rb").read()
-              cp3 = subprocess.run([sys.executable, "docx_macro_repair.py", xlsm_dir],
+              cp3 = subprocess.run([sys.executable, "office_macro_repair.py", xlsm_dir],
                                    capture_output=True, text=True, encoding="utf-8", errors="replace")
               print(cp3.stdout)
               assert cp3.returncode == 0, cp3.returncode
@@ -191,7 +191,7 @@ jobs:
                              '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                              f'<Relationships xmlns="{NS_REL}"><Relationship Id="rIdCustom1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="customXml/customXml1.xml"/></Relationships>')
                   z.writestr("xl/customXml/customXml1.xml", b"<upm>" + b"QUJD" * 20000 + b"</upm>")
-              cp4 = subprocess.run([sys.executable, "docx_macro_repair.py", bad_dir],
+              cp4 = subprocess.run([sys.executable, "office_macro_repair.py", bad_dir],
                                    capture_output=True, text=True, encoding="utf-8", errors="replace")
               print(cp4.stdout)
               assert cp4.returncode == 0, cp4.returncode
@@ -208,20 +208,19 @@ jobs:
             --standalone `
             --onefile `
             --zig `
-            --enable-plugin=tk-inter `
-            --windows-console-mode=attach `
+            --windows-console-mode=force `
             --windows-icon-from-ico=assets/app.ico `
             --windows-company-name=BINH `
-            --windows-product-name="Docx Macro Repair" `
+            --windows-product-name="Office Macro Repair" `
             --windows-file-version=${{ steps.ver.outputs.version }}.0 `
             --windows-product-version=${{ steps.ver.outputs.version }}.0 `
-            --windows-file-description="Docx Macro Repair - docm/doc to docx converter" `
+            --windows-file-description="Office Macro Repair - Word/Excel macro cleaner" `
             --include-package=olefile `
             --include-windows-runtime-dlls=no `
             --assume-yes-for-downloads `
             --output-filename="${{ env.EXE_NAME }}" `
             --output-dir=build `
-            docx_macro_repair.py
+            office_macro_repair.py
           if ($LASTEXITCODE -ne 0) { throw "Nuitka build thất bại" }
 
       - name: Kiểm tra EXE
@@ -238,7 +237,7 @@ jobs:
           if ($vi.FileVersion -notlike "${{ steps.ver.outputs.version }}*") {
             throw "FileVersion không khớp APP_VERSION"
           }
-          # subsystem 2 = GUI (không hiện cửa sổ console đen)
+          # subsystem 3 = Console (chạy trực tiếp trong PowerShell/CMD, không mở cửa sổ GUI)
           $fs = [System.IO.File]::OpenRead($exe)
           try {
             $br = New-Object System.IO.BinaryReader($fs)
@@ -247,8 +246,14 @@ jobs:
             $fs.Position = $peOff + 0x5C
             $sub = $br.ReadUInt16()
             Write-Host "subsystem = $sub"
-            if ($sub -ne 2) { throw "Subsystem phải là 2 (GUI), nhận $sub" }
+            if ($sub -ne 3) { throw "Subsystem phải là 3 (Console), nhận $sub" }
           } finally { $fs.Dispose() }
+          $verOut = & $exe --version 2>&1 | Out-String
+          Write-Host "version output = $($verOut.Trim())"
+          if ($LASTEXITCODE -ne 0) { throw "EXE --version thất bại với mã $LASTEXITCODE" }
+          if ($verOut -notmatch "Office Macro Repair ${{ steps.ver.outputs.version }}") {
+            throw "EXE --version không khớp APP_VERSION"
+          }
 
       - name: Xoá release cũ của cùng version (để release luôn khớp commit mới nhất)
         shell: pwsh
@@ -265,18 +270,18 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
-          name: "Docx Macro Repair v${{ steps.ver.outputs.version }}"
+          name: "Office Macro Repair v${{ steps.ver.outputs.version }}"
           make_latest: true
           fail_on_unmatched_files: true
           files: build/${{ env.EXE_NAME }}
           body: |
-            ## Docx Macro Repair v${{ steps.ver.outputs.version }}
+            ## Office Macro Repair v${{ steps.ver.outputs.version }}
 
-            Tải file bên dưới: **`Docx-Macro-Repair.exe`** — chạy trực tiếp, không cần cài Python.
+            Tải file bên dưới: **`Office-Macro-Repair.exe`** — chạy trực tiếp trong PowerShell/CMD, không cần cài Python (ứng dụng console, không có cửa sổ GUI).
 
             Link tải cố định (luôn là bản mới nhất):
             ```
-            https://github.com/${{ github.repository }}/releases/latest/download/Docx-Macro-Repair.exe
+            https://github.com/${{ github.repository }}/releases/latest/download/Office-Macro-Repair.exe
             ```
 
             ### Làm gì

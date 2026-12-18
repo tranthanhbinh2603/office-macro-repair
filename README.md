@@ -1,4 +1,4 @@
-# Docx Macro Repair
+# Office Macro Repair
 
 ## Đây là 1 sản phẩm của AI, nên sẽ không tránh khỏi sai sót. 
 
@@ -16,13 +16,13 @@ module, **giữ nguyên VBA thật và giữ nguyên đuôi `.docm`/`.xlsm`**.
 
 ## Tải về
 
-Vào trang **[Releases](../../releases/latest)** và tải `Docx-Macro-Repair.exe` — chạy trực tiếp,
-không cần cài Python.
+Vào trang **[Releases](../../releases/latest)** và tải `Office-Macro-Repair.exe` — chạy trực tiếp
+trong PowerShell/CMD, không cần cài Python (ứng dụng console, không có cửa sổ GUI).
 
 Link cố định, luôn trỏ bản mới nhất (dùng để gửi cho người khác):
 
 ```
-https://github.com/<owner>/<repo>/releases/latest/download/Docx-Macro-Repair.exe
+https://github.com/tranthanhbinh2603/office-macro-repair/releases/latest/download/Office-Macro-Repair.exe
 ```
 
 ## Nó xử lý những gì
@@ -46,45 +46,30 @@ Mặc định: **quét cả folder con**, **không tạo thư mục sao lưu**, 
 
 ## Dùng
 
-**GUI** — nháy đúp EXE (không hiện cửa sổ console đen):
-
-```
-Folder: [....\Hồ sơ  công ty]                          [ Chọn... ]
-[ ] Sao lưu bản gốc (_quarantine_docx)
-┌──────────────────────────────────────────────────────────────┐
-│ log realtime                                                 │
-└──────────────────────────────────────────────────────────────┘
-sẵn sàng                                        [ Thoát ] [ Chạy ]
-```
-
-**CLI**:
+**CLI** (chỉ chạy bằng dòng lệnh):
 
 ```powershell
 # quét đệ quy 1 folder, sửa tại chỗ
-.\Docx-Macro-Repair.exe "D:\Hồ sơ  công ty\Kế hoạch  2026"
+.\Office-Macro-Repair.exe "D:\Hồ sơ  công ty\Kế hoạch  2026"
 
 # sao lưu bản gốc vào <folder>\_quarantine_docx trước khi sửa
-.\Docx-Macro-Repair.exe "D:\A" --backup
+.\Office-Macro-Repair.exe "D:\A" --backup
 
 # chỉ folder hiện tại, không đệ quy
-.\Docx-Macro-Repair.exe "D:\A" --no-recursive
+.\Office-Macro-Repair.exe "D:\A" --no-recursive
 
 # không convert .doc nhị phân (chỉ xử lý package OOXML)
-.\Docx-Macro-Repair.exe "D:\A" --no-word
+.\Office-Macro-Repair.exe "D:\A" --no-word
 
 # xem trước, không ghi
-.\Docx-Macro-Repair.exe "D:\A" --dry-run
+.\Office-Macro-Repair.exe "D:\A" --dry-run
 
 # chẩn đoán 1 file, in cấu trúc package, không sửa
-.\Docx-Macro-Repair.exe --inspect "D:\A\file.docx"
+.\Office-Macro-Repair.exe --inspect "D:\A\file.docx"
 ```
 
-Exit code `0` khi không có file lỗi, `1` khi có file lỗi.
-
-> EXE là app GUI nên PowerShell **không chờ** nó xong: `& .\Docx-Macro-Repair.exe "D:\A"` trả về
-> prompt ngay. Muốn chờ: `& .\Docx-Macro-Repair.exe "D:\A" | Out-Host` hoặc
-> `Start-Process -Wait -NoNewWindow ".\Docx-Macro-Repair.exe" -ArgumentList '"D:\A"'`.
-> Trong cmd: `start /wait "" "Docx-Macro-Repair.exe" "D:\A"`.
+Exit code `0` khi không có file lỗi, `1` khi có file lỗi, `2` khi sai tham số/không truyền đường dẫn.
+EXE là ứng dụng console nên PowerShell/CMD chờ chạy xong và trả exit code trực tiếp.
 
 ## Cơ chế sửa
 
@@ -136,7 +121,7 @@ Chạy lại lần 2 không ghi gì (idempotent). Hỗ trợ Unicode/tiếng Vi�
 ## Repo có gì
 
 ```
-docx_macro_repair.py            # toàn bộ tool: CLI + GUI + logic sửa package
+office_macro_repair.py         # toàn bộ tool: CLI + logic sửa package
 assets/app.ico                  # icon EXE
 .github/workflows/release.yml   # CI: build + smoke test + phát hành release
 .gitignore
@@ -152,30 +137,31 @@ Local (Windows, Python 3.14+):
 
 ```powershell
 python -m pip install -U nuitka zstandard olefile
-python -m nuitka --standalone --onefile --zig --enable-plugin=tk-inter `
-  --windows-console-mode=attach --windows-icon-from-ico=assets/app.ico `
-  --windows-company-name=BINH --windows-product-name="Docx Macro Repair" `
-  --windows-file-version=1.3.0.0 --windows-product-version=1.3.0.0 `
-  --windows-file-description="Docx Macro Repair - docm/doc to docx converter" `
+python -m nuitka --standalone --onefile --zig `
+  --windows-console-mode=force --windows-icon-from-ico=assets/app.ico `
+  --windows-company-name=BINH --windows-product-name="Office Macro Repair" `
+  --windows-file-version=1.4.0.0 --windows-product-version=1.4.0.0 `
+  --windows-file-description="Office Macro Repair - Word/Excel macro cleaner" `
   --include-package=olefile `
   --include-windows-runtime-dlls=no --assume-yes-for-downloads `
-  --output-filename="Docx-Macro-Repair.exe" --output-dir=build docx_macro_repair.py
+  --output-filename="Office-Macro-Repair.exe" --output-dir=build office_macro_repair.py
 ```
 
-`--windows-console-mode=attach`: nháy đúp không hiện cửa sổ console đen, gọi từ terminal vẫn in log.
+`--windows-console-mode=force`: EXE là ứng dụng console — chạy trực tiếp trong PowerShell/CMD,
+không có cửa sổ GUI, PowerShell chờ xong và nhận exit code.
 
 ## CI/CD
 
 Push lên `main` là workflow tự chạy:
 
-1. đọc `APP_VERSION` trong `docx_macro_repair.py`;
+1. đọc `APP_VERSION` trong `office_macro_repair.py`;
 2. smoke test trên source: dựng file docm-đổi-đuôi giả, sửa, kiểm tra không còn part thực thi,
-   chạy lần 2 phải idempotent;
-3. build EXE onefile bằng Nuitka + zig;
-4. kiểm tra metadata và PE subsystem = 2 (GUI);
-5. xoá release cũ của cùng version rồi tạo lại, đính `Docx-Macro-Repair.exe`, đặt `make_latest`.
+   chạy lần 2 phải idempotent; kiểm tra `.xlsm` sạch giữ nguyên và `.xlsm` m0yv-only ra `.xlsx`;
+3. build EXE onefile bằng Nuitka + zig (console, không tkinter);
+4. kiểm tra metadata, PE subsystem = 3 (Console) và chạy thử `--version`;
+5. xoá release cũ của cùng version rồi tạo lại, đính `Office-Macro-Repair.exe`, đặt `make_latest`.
 
-Muốn ra bản mới: sửa `APP_VERSION` trong `docx_macro_repair.py` rồi commit lên `main`.
+Muốn ra bản mới: sửa `APP_VERSION` trong `office_macro_repair.py` rồi commit lên `main`.
 Nếu không đổi version, release hiện tại chỉ bị thay file EXE bằng bản mới nhất.
 
 ## Kiểm chứng đã chạy
