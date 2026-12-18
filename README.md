@@ -42,34 +42,37 @@ https://github.com/tranthanhbinh2603/office-macro-repair/releases/latest/downloa
 | `.rtf`, `.dotx`, `.dotm`, `.pdf`, `.xlsx`… | **bỏ qua hoàn toàn** (kể cả khi truyền trực tiếp 1 file) |
 | file 1,5 KB chỉ có `drs/` (stub không có `word/document.xml`) | báo `FILE RỖNG, không sửa` |
 
-Mặc định: **quét cả folder con**, **không tạo thư mục sao lưu**, ghi đè tại chỗ (atomic).
+Mặc định: **quét toàn bộ ổ đĩa cố định/removable nếu không truyền đường dẫn**, **luôn quét đệ quy**,
+**không tạo thư mục sao lưu** (chỉ backup khi có `--quarantine DIR`), ghi đè tại chỗ (atomic),
+luôn convert `.doc` nhị phân qua Word và luôn in log.
 
 ## Dùng
 
 **CLI** (chỉ chạy bằng dòng lệnh):
 
 ```powershell
-# quét đệ quy 1 folder, sửa tại chỗ
+# không truyền đường dẫn: quét toàn bộ ổ đĩa, sửa tại chỗ, không backup
+.\Office-Macro-Repair.exe
+
+# quét đệ quy 1 folder/file, sửa tại chỗ, không backup
 .\Office-Macro-Repair.exe "D:\Hồ sơ  công ty\Kế hoạch  2026"
 
-# sao lưu bản gốc vào <folder>\_quarantine_docx trước khi sửa
-.\Office-Macro-Repair.exe "D:\A" --backup
+# quét nhiều nguồn
+.\Office-Macro-Repair.exe "D:\A" "E:\B"
 
-# chỉ folder hiện tại, không đệ quy
-.\Office-Macro-Repair.exe "D:\A" --no-recursive
+# quét 1 folder và backup bản gốc vào E:\Backup trước khi sửa
+.\Office-Macro-Repair.exe "D:\A" --quarantine "E:\Backup"
 
-# không convert .doc nhị phân (chỉ xử lý package OOXML)
-.\Office-Macro-Repair.exe "D:\A" --no-word
-
-# xem trước, không ghi
-.\Office-Macro-Repair.exe "D:\A" --dry-run
-
-# chẩn đoán 1 file, in cấu trúc package, không sửa
-.\Office-Macro-Repair.exe --inspect "D:\A\file.docx"
+# quét toàn bộ ổ đĩa và backup bản gốc vào E:\Backup trước khi sửa
+.\Office-Macro-Repair.exe --quarantine "E:\Backup"
 ```
 
-Exit code `0` khi không có file lỗi, `1` khi có file lỗi, `2` khi sai tham số/không truyền đường dẫn.
-EXE là ứng dụng console nên PowerShell/CMD chờ chạy xong và trả exit code trực tiếp.
+Chỉ còn các tuỳ chọn: `PATH ...` (không bắt buộc), `--quarantine DIR`, `--version`, `-h/--help`.
+Đã bỏ `--backup`, `--no-backup`, `--dry-run`, `--inspect`, `--no-recursive`, `--no-word`, `--quiet`:
+luôn quét đệ quy, luôn convert `.doc` nhị phân qua Word, luôn in log, không có chế độ xem trước/chẩn đoán.
+
+Exit code `0` khi không có file lỗi, `1` khi có file lỗi/không đọc được/convert thất bại, `2` khi sai tham số
+hoặc không tìm thấy ổ đĩa. EXE là ứng dụng console nên PowerShell/CMD chờ chạy xong và trả exit code trực tiếp.
 
 ## Cơ chế sửa
 
@@ -140,7 +143,7 @@ python -m pip install -U nuitka zstandard olefile
 python -m nuitka --standalone --onefile --zig `
   --windows-console-mode=force --windows-icon-from-ico=assets/app.ico `
   --windows-company-name=BINH --windows-product-name="Office Macro Repair" `
-  --windows-file-version=1.4.1.0 --windows-product-version=1.4.1.0 `
+  --windows-file-version=1.5.0.0 --windows-product-version=1.5.0.0 `
   --windows-file-description="Office Macro Repair - Word/Excel macro cleaner" `
   --include-package=olefile `
   --include-windows-runtime-dlls=no --assume-yes-for-downloads `
@@ -170,7 +173,7 @@ Nếu không đổi version, release hiện tại chỉ bị thay file EXE bằn
 - Bộ file thật: `.docx` nhiễm (808.075 B) → 26.986 B, mở lại bằng Word: `HasVBProject=False`,
   5 trang / 1684 từ / 4 bảng; `.doc` nhị phân giữ nguyên 25 trang / 10750 từ / 8 bảng;
   `.docm` và `.doc` giả OOXML đều ra `.docx` sạch.
-- `.dotx` không bị chạm; không tạo `_quarantine_docx` khi không bật `--backup`.
+- `.dotx` không bị chạm; không tạo `_quarantine_docx` khi không bật backup.
 - File stub: hash không đổi sau khi chạy.
 - Chạy lần 2 trên cùng folder: không file nào bị ghi lại.
 - `.xlsm` thật (có VBA thật) bị m0yv: sau sửa vẫn là `.xlsm`, còn `xl/vbaProject.bin` với module thật, payload/code m0yv bị bỏ; mở Excel chạy thử macro thật cho kết quả đúng.

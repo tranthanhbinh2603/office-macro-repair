@@ -30,10 +30,11 @@ và chỉ cảnh báo.
 Đường dẫn Unicode/tiếng Việt nhiều khoảng cách, path > 260 ký tự (\\\\?\\ prefix).
 
 CLI:
-  python office_macro_repair.py [PATH ...] [--no-backup] [--dry-run] [--no-recursive]
-                                [--no-word] [--quarantine DIR] [--inspect] [--quiet]
+  python office_macro_repair.py [PATH ...] [--quarantine DIR]
 
-Không truyền PATH -> in hướng dẫn và trả exit code 2.
+  - Không truyền PATH: quét toàn bộ ổ đĩa cố định/removable (đệ quy), không backup.
+  - Có --quarantine DIR: backup bản gốc vào DIR trước khi sửa.
+  - Luôn quét đệ quy, luôn convert .doc nhị phân qua Word, luôn in log.
 """
 
 from __future__ import annotations
@@ -65,7 +66,7 @@ except Exception:
 # định danh ứng dụng (CI đọc 2 hằng số này để build + đặt tag release)
 # --------------------------------------------------------------------------- #
 APP_NAME = "Office Macro Repair"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.5.0"
 
 # --------------------------------------------------------------------------- #
 # hằng số định dạng
@@ -1498,7 +1499,7 @@ def quarantine_copy(src: str, root: str, qdir: str) -> None:
 
 
 def process_file(path: str, root: str, *, backup: bool, qdir: str,
-                 allow_word: bool, log: Log, stats: Stats, dry_run: bool) -> None:
+                 log: Log, stats: Stats, dry_run: bool) -> None:
     stats.scanned += 1
     f = inspect(path)
     rel = os.path.relpath(path, root)
@@ -1547,10 +1548,6 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
     try:
         # .doc nhị phân: convert qua Word (macro disabled), rồi hậu kiểm gỡ macro sót
         if f.kind == "legacy":
-            if not allow_word:
-                stats.skipped += 1
-                log(f"{rel}: cần Word để convert .doc -> .docx (đang tắt --no-word)", "skip")
-                return
             # Word ghi ra file tạm cùng thư mục rồi mới thay vào đích
             d = os.path.dirname(hp(target)) or "."
             fd, tmp_dst = tempfile.mkstemp(prefix=".docr_w_", suffix=".docx", dir=d)
@@ -1675,7 +1672,31 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
 # --------------------------------------------------------------------------- #
 # quét folder
 # --------------------------------------------------------------------------- #
-def iter_files(root: str, recursive: bool) -> Iterable[str]:
+def list_all_drives() -> List[str]:
+    """Trả các ổ đĩa local cố định (3) và removable (2), dạng 'C:\\'."""
+    if os.name != "nt":
+        return []
+    try:
+        k32 = ctypes.windll.kernel32
+        mask = k32.GetLogicalDrives()
+        out: List[str] = []
+        for i in range(26):
+            if not (mask & (1 << i)):
+                continue
+            root = f"{chr(65 + i)}:\\"
+            try:
+                if k32.GetDriveTypeW(root) not in (2, 3):
+                    continue
+                if os.path.exists(root):
+                    out.append(root)
+            except OSError:
+                continue
+        return out
+    except Exception:
+        return []
+
+
+def iter_files(root: str, exclude_dirs: Iterable[str] = ()) -> Iterable[str]:
     root = hp(root)
     if os.path.isfile(root):
         fn = os.path.basename(root)
@@ -1683,8 +1704,24 @@ def iter_files(root: str, recursive: bool) -> Iterable[str]:
         if ext in OFFICE_EXT_IN and not fn.startswith("~$"):
             yield root
         return
+    excluded = set()
+    for d in exclude_dirs:
+        if not d:
+            continue
+        try:
+            excluded.add(os.path.normcase(os.path.realpath(os.path.abspath(d))))
+        except OSError:
+            excluded.add(os.path.normcase(os.path.abspath(d)))
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d.lower() != QUARANTINE_NAME]
+        kept = []
+        for d in dirnames:
+            if d.lower() == QUARANTINE_NAME:
+                continue
+            full = os.path.normcase(os.path.realpath(os.path.abspath(os.path.join(dirpath, d))))
+            if full in excluded:
+                continue
+            kept.append(d)
+        dirnames[:] = kept
         for fn in filenames:
             ext = os.path.splitext(fn)[1].lower()
             if ext not in OFFICE_EXT_IN:
@@ -1692,13 +1729,12 @@ def iter_files(root: str, recursive: bool) -> Iterable[str]:
             if fn.startswith("~$"):
                 continue
             yield os.path.join(dirpath, fn)
-        if not recursive:
-            break
 
 
-def scan_roots(roots: List[str], *, recursive: bool, backup: bool, qdir: Optional[str],
-               allow_word: bool, dry_run: bool, log: Log) -> Stats:
+def scan_roots(roots: List[str], *, backup: bool, qdir: Optional[str],
+               log: Log) -> Stats:
     stats = Stats()
+    q_abs = os.path.abspath(hp(qdir)) if (backup and qdir) else None
     for root in roots:
         root = hp(root)
         if not os.path.exists(root):
@@ -1706,15 +1742,20 @@ def scan_roots(roots: List[str], *, recursive: bool, backup: bool, qdir: Optiona
             stats.failed += 1
             continue
         base_dir = root if os.path.isdir(root) else os.path.dirname(root)
-        q = qdir or os.path.join(base_dir, QUARANTINE_NAME)
-        if backup and not dry_run:
-            os.makedirs(hp(q), exist_ok=True)
+        q = q_abs or (os.path.join(base_dir, QUARANTINE_NAME) if backup else "")
+        if backup and q:
+            try:
+                os.makedirs(hp(q), exist_ok=True)
+            except Exception as e:
+                log(f"không tạo được thư mục backup {q}: {e}", "err")
+                stats.failed += 1
+                continue
         log(f"=== {base_dir}")
-        files = list(iter_files(root, recursive))
-        log(f"    {len(files)} file .docx/.docm/.doc")
+        files = list(iter_files(root, [q] if (backup and q) else []))
+        log(f"    {len(files)} file .docx/.docm/.doc/.xlsm")
         for p in files:
-            process_file(p, base_dir, backup=backup, qdir=q, allow_word=allow_word,
-                         log=log, stats=stats, dry_run=dry_run)
+            process_file(p, base_dir, backup=backup, qdir=q,
+                         log=log, stats=stats, dry_run=False)
     log("")
     log(stats.line(), "ok")
     return stats
@@ -1723,29 +1764,6 @@ def scan_roots(roots: List[str], *, recursive: bool, backup: bool, qdir: Optiona
 # --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
-def report_file(path: str, log: Log) -> None:
-    """--inspect: in cấu trúc package + kết luận, không sửa gì."""
-    p = hp(path)
-    log(f"=== {os.path.basename(path)}  ({os.path.getsize(p)} B)" if os.path.exists(p)
-        else f"=== {path}  (KHÔNG TỒN TẠI)", "info")
-    if not os.path.exists(p):
-        return
-    f = inspect(path)
-    log(f"    kết luận: {f.kind.upper()} — {'; '.join(f.reasons) if f.reasons else 'ok'}")
-    try:
-        with zipfile.ZipFile(p) as zf:
-            names = zf.namelist()
-            main = None
-            if "[Content_Types].xml" in names:
-                mp = "xl/workbook.xml" if any(n.lower() == "xl/workbook.xml" for n in names) else "word/document.xml"
-                main = _main_part_ct(zf.read("[Content_Types].xml"), mp)
-            log(f"    main content-type: {main}")
-            for i in zf.infolist():
-                log(f"    {i.file_size:>10}  {i.filename}")
-    except (zipfile.BadZipFile, OSError) as e:
-        log(f"    không phải ZIP/OOXML: {e}", "warn")
-
-
 def _hide_own_console_window() -> None:
     """Ẩn cửa sổ console nếu tiến trình tự tạo console riêng (mở trực tiếp/double-click).
 
@@ -1782,35 +1800,33 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ap = argparse.ArgumentParser(
         description="Chuyển .docm/.doc -> .docx và xử lý m0yv trong .docx/.docm/.xlsm (giữ VBA thật nếu có)")
-    ap.add_argument("paths", nargs="*", help="folder hoặc file cần xử lý")
+    ap.add_argument("paths", nargs="*", help="folder hoặc file cần xử lý (không truyền: quét toàn bộ ổ đĩa)")
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
-    ap.add_argument("--no-backup", action="store_true", help="không sao lưu bản gốc (mặc định)")
-    ap.add_argument("--backup", action="store_true", help="sao lưu bản gốc vào _quarantine_docx")
-    ap.add_argument("--quarantine", default=None, help=f"thư mục sao lưu (mặc định <folder>/{QUARANTINE_NAME})")
-    ap.add_argument("--no-recursive", action="store_true", help="chỉ folder hiện tại (mặc định: đệ quy)")
-    ap.add_argument("--no-word", action="store_true", help="không convert .doc nhị phân qua Word")
-    ap.add_argument("--dry-run", action="store_true", help="chỉ liệt kê, không ghi")
-    ap.add_argument("--inspect", action="store_true", help="chỉ in cấu trúc file (chẩn đoán), không sửa")
-    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument(
+        "--quarantine",
+        metavar="DIR",
+        default=None,
+        help="backup bản gốc vào thư mục DIR trước khi sửa (không truyền: không backup)",
+    )
     args = ap.parse_args(argv)
 
-    if args.inspect:
-        if not args.paths:
-            ap.error("--inspect cần ít nhất 1 đường dẫn file")
-        log = Log(quiet=args.quiet)
-        for p in args.paths:
-            report_file(p, log)
-        return 0
+    if args.quarantine is not None and not args.quarantine.strip():
+        ap.error("--quarantine cần đường dẫn thư mục")
+    paths = list(args.paths)
+    log = Log()
+    if not paths:
+        paths = list_all_drives()
+        if not paths:
+            print("[x] Không tìm thấy ổ đĩa nào để quét.", file=sys.stderr)
+            return 2
+        log(f"[i] Không truyền đường dẫn — quét toàn bộ ổ: {', '.join(paths)}")
 
-    if not args.paths:
-        ap.print_help(sys.stderr)
-        return 2
-
-    log = Log(quiet=args.quiet)
-    st = scan_roots(args.paths, recursive=not args.no_recursive,
-                    backup=args.backup and not args.no_backup,
-                    qdir=args.quarantine, allow_word=not args.no_word,
-                    dry_run=args.dry_run, log=log)
+    st = scan_roots(
+        paths,
+        backup=args.quarantine is not None,
+        qdir=args.quarantine,
+        log=log,
+    )
     return 0 if st.failed == 0 else 1
 
 
