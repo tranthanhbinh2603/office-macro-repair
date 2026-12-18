@@ -277,7 +277,7 @@ jobs:
           body: |
             ## Office Macro Repair v${{ steps.ver.outputs.version }}
 
-            Tải file bên dưới: **`Office-Macro-Repair.exe`** — chạy trực tiếp trong PowerShell/CMD, không cần cài Python (ứng dụng console, không có cửa sổ GUI).
+            Tải file bên dưới: **`Office-Macro-Repair.exe`** — chạy bằng dòng lệnh trong PowerShell/CMD, không cần cài Python; không có GUI, mở trực tiếp sẽ tự ẩn cửa sổ console.
 
             Link tải cố định (luôn là bản mới nhất):
             ```

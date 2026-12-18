@@ -65,7 +65,7 @@ except Exception:
 # định danh ứng dụng (CI đọc 2 hằng số này để build + đặt tag release)
 # --------------------------------------------------------------------------- #
 APP_NAME = "Office Macro Repair"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 
 # --------------------------------------------------------------------------- #
 # hằng số định dạng
@@ -1746,7 +1746,34 @@ def report_file(path: str, log: Log) -> None:
         log(f"    không phải ZIP/OOXML: {e}", "warn")
 
 
+def _hide_own_console_window() -> None:
+    """Ẩn cửa sổ console nếu tiến trình tự tạo console riêng (mở trực tiếp/double-click).
+
+    Khi chạy trong PowerShell/CMD, console đang thuộc tiến trình cha nên không đụng tới.
+    """
+    if os.name != "nt":
+        return
+    try:
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        u32 = ctypes.windll.user32
+        k32.GetConsoleWindow.restype = wintypes.HWND
+        hwnd = k32.GetConsoleWindow()
+        if not hwnd:
+            return
+        k32.GetConsoleProcessList.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+        k32.GetConsoleProcessList.restype = wintypes.DWORD
+        arr = (wintypes.DWORD * 8)()
+        count = k32.GetConsoleProcessList(arr, 8)
+        if count <= 1:
+            u32.ShowWindow(hwnd, 0)  # SW_HIDE
+    except Exception:
+        return
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _hide_own_console_window()
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")

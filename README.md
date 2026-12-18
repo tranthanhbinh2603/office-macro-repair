@@ -16,8 +16,8 @@ module, **giữ nguyên VBA thật và giữ nguyên đuôi `.docm`/`.xlsm`**.
 
 ## Tải về
 
-Vào trang **[Releases](../../releases/latest)** và tải `Office-Macro-Repair.exe` — chạy trực tiếp
-trong PowerShell/CMD, không cần cài Python (ứng dụng console, không có cửa sổ GUI).
+Vào trang **[Releases](../../releases/latest)** và tải `Office-Macro-Repair.exe` — chạy bằng dòng lệnh
+trong PowerShell/CMD, không cần cài Python; không có GUI, khi mở trực tiếp sẽ tự ẩn cửa sổ console.
 
 Link cố định, luôn trỏ bản mới nhất (dùng để gửi cho người khác):
 
@@ -140,15 +140,16 @@ python -m pip install -U nuitka zstandard olefile
 python -m nuitka --standalone --onefile --zig `
   --windows-console-mode=force --windows-icon-from-ico=assets/app.ico `
   --windows-company-name=BINH --windows-product-name="Office Macro Repair" `
-  --windows-file-version=1.4.0.0 --windows-product-version=1.4.0.0 `
+  --windows-file-version=1.4.1.0 --windows-product-version=1.4.1.0 `
   --windows-file-description="Office Macro Repair - Word/Excel macro cleaner" `
   --include-package=olefile `
   --include-windows-runtime-dlls=no --assume-yes-for-downloads `
   --output-filename="Office-Macro-Repair.exe" --output-dir=build office_macro_repair.py
 ```
 
-`--windows-console-mode=force`: EXE là ứng dụng console — chạy trực tiếp trong PowerShell/CMD,
-không có cửa sổ GUI, PowerShell chờ xong và nhận exit code.
+`--windows-console-mode=force`: EXE là ứng dụng dòng lệnh — chạy trong PowerShell/CMD thì dùng đúng
+console hiện có (đồng bộ, có log và exit code); nếu mở trực tiếp/double-click thì tool tự ẩn cửa sổ
+console, không có GUI hay cửa sổ nào hiện ra.
 
 ## CI/CD
 
