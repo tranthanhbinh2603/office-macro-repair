@@ -11,9 +11,14 @@ office_macro_repair.py — xử lý .docx/.docm/.doc (Word) và .xlsm (Excel), t
      nếu có VBA thật + m0yv).
   3. .doc
      - nếu thực chất là package OOXML (docm/docx bị đổi đuôi) -> dựng lại, ra .docx.
-     - nếu là .doc nhị phân (OLE/CFB) -> convert qua Word COM với macro bị
-       disable tuyệt đối (AutomationSecurity = 3).
-  4. .xlsm có m0yv + VBA thật -> bỏ phần m0yv, giữ VBA thật và giữ .xlsm.
+     - nếu là .doc nhị phân (OLE/CFB) -> convert qua Word COM (ctypes IDispatch trực
+       tiếp, không cần PowerShell) với macro bị disable tuyệt đối (AutomationSecurity = 3).
+  4. .xls (Excel cũ)
+     - nếu thực chất là package OOXML (xlsx/xlsm đổi đuôi) -> dựng lại đúng .xlsx/.xlsm.
+     - nếu là .xls nhị phân (OLE/CFB) hoặc định dạng Excel cũ khác (XML/HTML/TSV đổi
+       đuôi .xls) -> convert qua Excel COM (ctypes IDispatch trực tiếp, không cần
+       PowerShell) với AutomationSecurity = 3 (macro bị disable tuyệt đối) ra .xlsx sạch.
+  5. .xlsm có m0yv + VBA thật -> bỏ phần m0yv, giữ VBA thật và giữ .xlsm.
      .xlsm chỉ có macro m0yv -> bỏ hết macro, ra .xlsx.
      .xlsm không có dấu hiệu m0yv -> giữ nguyên.
 
@@ -24,8 +29,9 @@ vbaProject.bin (khi không có VBA thật), vbaData, customUI m0yv, customXml pa
 (<tag>base64 lớn</tag>), _xmlsignatures, webextensions, w:attachedTemplate và các
 relationship tương ứng. Với VBA thật bị chèn code m0yv: gỡ block khai báo/loader/call
 trong module (kể cả bị chèn ở cuối file), nén lại MS-OVBA và dựng lại CFB.
-word/embeddings + word/activeX được GIỮ (tham chiếu inline, xoá sẽ hỏng file)
-và chỉ cảnh báo.
+word/embeddings + word/activeX được GIỮ (tham chiếu inline, xoá sẽ hỏng file);
+Equation/MathType/PBrush và workbook OOXML không macro được nhận diện là an toàn,
+part nhúng lạ mới cảnh báo.
 
 Đường dẫn Unicode/tiếng Việt nhiều khoảng cách, path > 260 ký tự (\\\\?\\ prefix).
 
@@ -47,10 +53,10 @@ import re
 import shutil
 import stat
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from dataclasses import dataclass, field
 from typing import Iterable, List, Optional, Tuple
@@ -66,7 +72,7 @@ except Exception:
 # định danh ứng dụng (CI đọc 2 hằng số này để build + đặt tag release)
 # --------------------------------------------------------------------------- #
 APP_NAME = "Office Macro Repair"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 
 # --------------------------------------------------------------------------- #
 # hằng số định dạng
@@ -96,12 +102,12 @@ DROP_PART_PREFIX = (
     "xl/vbaproject", "xl/vbadata",
 )
 
-# part nguy hiểm nhưng KHÔNG tự ý bỏ (được tham chiếu inline -> xoá sẽ hỏng file)
+# các part nhúng được giữ nguyên nhưng cần phân loại trước khi cảnh báo
 WARN_PART_PREFIX = ("word/embeddings/", "word/activex/")
 
 # CHỈ các đuôi này được quét:
-#   .docx/.docm/.doc (Word) và .xlsm (Excel — chỉ xử lý khi có dấu hiệu m0yv)
-OFFICE_EXT_IN = {".docx", ".docm", ".doc", ".xlsm"}
+#   .docx/.docm/.doc (Word), .xlsm/.xls (Excel — .xls được chuyển sang .xlsx sạch)
+OFFICE_EXT_IN = {".docx", ".docm", ".doc", ".xlsm", ".xls"}
 WORD_EXT_OUT = ".docx"
 EXCEL_EXT_OUT = ".xlsx"
 
@@ -885,6 +891,73 @@ def _ole_kind(data: bytes) -> str:
     return "ole"
 
 
+def _classify_embedded_part(name: str, data: bytes) -> Tuple[bool, str]:
+    """Phân loại part nhúng để cảnh báo đúng chỗ.
+
+    Equation/MathType/PBrush và workbook OOXML không macro là đối tượng nội dung
+    bình thường (giữ nguyên vì document.xml tham chiếu inline), không cần cảnh báo.
+    """
+    if _is_ole(data):
+        if _olefile is None:
+            return False, "OLE"
+        try:
+            ole = _olefile.OleFileIO(io.BytesIO(data))
+            try:
+                entries = ole.listdir(streams=True, storages=True)
+                for e in entries:
+                    joined = "/".join(x.lower() for x in e)
+                    if "vba" in joined or "macro" in joined:
+                        return False, "OLE có thành phần VBA/macro"
+                cls = ""
+                for e in entries:
+                    if e and e[-1].lower() == "\x01compobj":
+                        raw = ole.openstream(e).read()
+                        cls = " ".join(
+                            m.decode("latin-1", "replace")
+                            for m in re.findall(rb"[ -~]{3,}", raw)
+                        )
+                        break
+                low_cls = cls.lower()
+                if "equation" in low_cls or "mathtype" in low_cls:
+                    return True, "equation"
+                if "pbrush" in low_cls or "bitmap image" in low_cls:
+                    return True, "paint"
+                if (not low_cls or "package" in low_cls or "word.document" in low_cls
+                        or "excel.sheet" in low_cls):
+                    return False, "OLE " + (cls[:70] or "không rõ lớp")
+                return False, "OLE " + cls[:70]
+            finally:
+                ole.close()
+        except Exception:
+            return False, "OLE không đọc được"
+    if data[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                names = zf.namelist()
+                for n in names:
+                    ln = n.lower()
+                    if any(k in ln for k in ("vbaproject", "vbadata", "customui",
+                                              "webextension", "activex", "externallink")):
+                        return False, f"OOXML nhúng có {n}"
+                    if ln.startswith(("customxml/", "xl/customxml/")) and ln.endswith(".xml"):
+                        if _is_m0yv_customxml(n, zf.read(n)):
+                            return False, f"OOXML nhúng có payload m0yv ({n})"
+                ct_name = next((n for n in names if n.lower() == "[content_types].xml"), None)
+                if ct_name:
+                    ct = zf.read(ct_name).lower()
+                    if b"macroenabled" in ct or b"vbaproject" in ct:
+                        return False, "OOXML nhúng khai báo macroEnabled"
+                return True, "OOXML nhúng"
+        except Exception:
+            return False, "ZIP nhúng hỏng"
+    if data[:4] == b"%PDF":
+        return False, "PDF nhúng"
+    if (data[:2] == b"BM" or data[:8] == b"\x89PNG\r\n\x1a\n"
+            or data[:2] == b"\xff\xd8"):
+        return True, "ảnh nhúng"
+    return False, "part nhúng không nhận dạng"
+
+
 @dataclass
 class Finding:
     path: str
@@ -910,17 +983,27 @@ def inspect(path: str) -> Finding:
         return Finding(path, "broken", [f"không đọc được: {e}"], ext)
 
     if head.startswith(b"{\\rtf"):
-        return Finding(path, "legacy", ["RTF — không thuộc phạm vi (chỉ docx/docm/xlsm)"], ext)
+        fam = "excel" if ext == ".xls" else "word"
+        main = "xl/workbook.xml" if fam == "excel" else "word/document.xml"
+        return Finding(path, "legacy", ["RTF"], ext, fam, main)
 
     if _is_ole(head):
         with open(hp(path), "rb") as f:
             data = f.read(0x4000)
         if _ole_kind(data) == "encrypted":
             return Finding(path, "encrypted", ["OLE/CFB mã hoá bằng mật khẩu"], ext)
+        if ext == ".xls":
+            return Finding(path, "legacy",
+                           [".xls nhị phân (OLE/CFB) -> convert qua Excel, macro bị disable"],
+                           ext, "excel", "xl/workbook.xml")
         return Finding(path, "legacy",
                        [".doc nhị phân (OLE/CFB) -> convert qua Word, macro bị disable"], ext)
 
     if head[:4] != b"PK\x03\x04":
+        if ext == ".xls":
+            return Finding(path, "legacy",
+                           [".xls định dạng cũ (không phải OLE/OOXML) -> convert qua Excel, macro bị disable"],
+                           ext, "excel", "xl/workbook.xml")
         return Finding(path, "broken", ["không phải ZIP/OOXML"], ext)
 
     try:
@@ -1030,16 +1113,25 @@ def inspect(path: str) -> Finding:
                     if kind != "clean" and not reasons:
                         add_reason("cần chuẩn hoá sang docx")
             else:
-                # Excel (.xlsm): file không có dấu hiệu m0yv thì giữ nguyên (không chuyển xlsx)
-                if m0yv or payload_parts or customui_parts:
+                # Excel (.xlsm / .xls thực chất là OOXML)
+                if ext == ".xls":
+                    if m0yv or payload_parts or customui_parts:
+                        kind = "macro"
+                        add_reason("xls thực chất là OOXML có dấu hiệu m0yv — cần xử lý")
+                    elif main_ct == CT_XLSM or has_vba:
+                        kind = "macro"
+                        add_reason("xls thực chất là OOXML macro-enabled — dựng lại an toàn")
+                    else:
+                        kind = "template"
+                        add_reason("xls thực chất là package OOXML (xlsx) — đổi đuôi .xlsx")
+                elif m0yv or payload_parts or customui_parts:
                     kind = "macro"
+                    add_reason("cần xử lý m0yv")
                 elif main_ct == CT_XLSM or has_vba:
                     kind = "clean"
                     add_reason("xlsm không có dấu hiệu m0yv — giữ nguyên")
                 else:
                     kind = "clean"
-                if kind != "clean" and not reasons:
-                    add_reason("cần xử lý m0yv")
 
             return Finding(
                 path, kind, reasons, ext, family, main_part, main_ct,
@@ -1222,10 +1314,19 @@ def build_clean_package(
     for n in names:
         low_map.setdefault(n.lower(), n)
 
-    # part nguy hiểm nhưng giữ lại để không phá tham chiếu inline
+    # part nhúng giữ lại để không phá tham chiếu inline; chỉ cảnh báo loại lạ
     for n in names:
-        if n.lower().startswith(WARN_PART_PREFIX):
-            stats.warnings.append(f"có part nhúng {n} (giữ nguyên, cần kiểm tra thủ công)")
+        low = n.lower()
+        if low.startswith("word/embeddings/"):
+            safe, desc = _classify_embedded_part(n, zin.read(n))
+            if not safe:
+                stats.warnings.append(
+                    f"có part nhúng {n} ({desc}) — giữ nguyên, cần kiểm tra thủ công"
+                )
+        elif low.startswith(("word/activex/", "xl/activex/")):
+            stats.warnings.append(
+                f"có part nhúng {n} (ActiveX) — giữ nguyên, cần kiểm tra thủ công"
+            )
 
     drop: set = set()
     replacements: dict = {}
@@ -1399,50 +1500,525 @@ def validate_package(path: str) -> Tuple[bool, List[str]]:
 
 # --------------------------------------------------------------------------- #
 # convert .doc nhị phân qua Word COM (macro bị disable tuyệt đối)
+# Gọi IDispatch trực tiếp bằng ctypes — không cần PowerShell/pywin32, chạy được
+# cả trong WinPE không có PowerShell.
 # --------------------------------------------------------------------------- #
-WORD_PS = r"""
-$ErrorActionPreference = 'Stop'
-$src = $env:DOCR_SRC
-$dst = $env:DOCR_DST
-$word = New-Object -ComObject Word.Application
-$word.Visible = $false
-$word.DisplayAlerts = 0
-$word.AutomationSecurity = 3   # msoAutomationSecurityForceDisable
-try {
-    $doc = $word.Documents.Open($src, $false, $true)
-    $doc.SaveAs2($dst, 16)     # wdFormatXMLDocument -> .docx
-    $doc.Close($false)
-} finally {
-    $word.Quit()
-    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($word)
-}
-"""
+_COM_VT_I4 = 3
+_COM_VT_R8 = 5
+_COM_VT_BSTR = 8
+_COM_VT_DISPATCH = 9
+_COM_VT_ERROR = 10
+_COM_VT_BOOL = 11
+_COM_DISPATCH_METHOD = 1
+_COM_DISPATCH_PROPERTYGET = 2
+_COM_DISPATCH_PROPERTYPUT = 4
+_COM_DISPID_PROPERTYPUT = -3
+_COM_CLSCTX_LOCAL_SERVER = 4
+_COM_COINIT_APARTMENTTHREADED = 2
+_COM_RETRY_HRS = (0x80010001, 0x8001010A, 0x8001010B)  # rejected / retry later
+_COM_API = None
+
+
+class _ComError(Exception):
+    def __init__(self, what: str, hr: int):
+        super().__init__("%s (HRESULT %#010x)" % (what, hr & 0xFFFFFFFF))
+        self.hr = hr
+
+
+class _ComGuid(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _ComVariantValue(ctypes.Union):
+    _fields_ = [
+        ("llVal", ctypes.c_int64),
+        ("lVal", ctypes.c_int32),
+        ("wVal", ctypes.c_uint16),
+        ("boolVal", ctypes.c_int16),
+        ("bstrVal", ctypes.c_void_p),
+        ("pdispVal", ctypes.c_void_p),
+        ("punkVal", ctypes.c_void_p),
+        ("doubleVal", ctypes.c_double),
+        ("_pad", ctypes.c_byte * 16),
+    ]
+
+
+class _ComVariant(ctypes.Structure):
+    _fields_ = [
+        ("vt", ctypes.c_uint16),
+        ("wReserved1", ctypes.c_uint16),
+        ("wReserved2", ctypes.c_uint16),
+        ("wReserved3", ctypes.c_uint16),
+        ("val", _ComVariantValue),
+    ]
+
+
+class _ComDispParams(ctypes.Structure):
+    _fields_ = [
+        ("rgvarg", ctypes.c_void_p),
+        ("rgdispidNamedArgs", ctypes.c_void_p),
+        ("cArgs", ctypes.c_uint),
+        ("cNamedArgs", ctypes.c_uint),
+    ]
+
+
+_COM_IID_IDISPATCH = _ComGuid(0x00020400, 0, 0, (ctypes.c_ubyte * 8)(0xC0, 0, 0, 0, 0, 0, 0, 0x46))
+_COM_IID_NULL = _ComGuid()
+
+
+class _ComPtr:
+    __slots__ = ("ptr",)
+
+    def __init__(self, ptr=0):
+        self.ptr = int(ptr or 0)
+
+    def __bool__(self):
+        return bool(self.ptr)
+
+    def release(self):
+        p = self.ptr
+        self.ptr = 0
+        if p:
+            try:
+                _com_fn(p, 2, ctypes.c_uint32)(p)
+            except Exception:
+                pass
+
+
+def _com_api():
+    global _COM_API
+    if _COM_API is None:
+        ole32 = ctypes.windll.ole32
+        oleaut32 = ctypes.windll.oleaut32
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        ole32.CoInitializeEx.restype = ctypes.c_int32
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+        ole32.CLSIDFromProgID.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
+        ole32.CLSIDFromProgID.restype = ctypes.c_int32
+        ole32.CoCreateInstance.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        ole32.CoCreateInstance.restype = ctypes.c_int32
+        oleaut32.SysAllocString.argtypes = [ctypes.c_wchar_p]
+        oleaut32.SysAllocString.restype = ctypes.c_void_p
+        oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+        oleaut32.SysFreeString.restype = None
+        _COM_API = (ole32, oleaut32)
+    return _COM_API
+
+
+def _com_fn(ptr: int, index: int, restype, *argtypes):
+    vtbl = ctypes.cast(ctypes.c_void_p(ptr), ctypes.POINTER(ctypes.c_void_p))[0]
+    fnptr = ctypes.cast(ctypes.c_void_p(vtbl), ctypes.POINTER(ctypes.c_void_p))[index]
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(fnptr)
+
+
+def _com_create(ole32, progid: str) -> _ComPtr:
+    clsid = _ComGuid()
+    hr = ole32.CLSIDFromProgID(progid, ctypes.byref(clsid))
+    if hr < 0:
+        raise _ComError("không tìm thấy COM %s" % progid, hr)
+    out = ctypes.c_void_p()
+    hr = ole32.CoCreateInstance(
+        ctypes.byref(clsid), None, _COM_CLSCTX_LOCAL_SERVER,
+        ctypes.byref(_COM_IID_IDISPATCH), ctypes.byref(out),
+    )
+    if hr < 0 or not out.value:
+        raise _ComError("không khởi tạo được COM %s" % progid, hr)
+    return _ComPtr(out.value)
+
+
+def _com_invoke(ptr: int, name: str, flags: int, *args, want_result: bool = False,
+                prop_put: bool = False):
+    oleaut32 = _com_api()[1]
+    fn_id = _com_fn(
+        ptr, 5, ctypes.c_int32,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
+        ctypes.c_uint32, ctypes.c_void_p,
+    )
+    names = (ctypes.c_wchar_p * 1)(name)
+    dispid = ctypes.c_int32()
+    hr = fn_id(ptr, ctypes.byref(_COM_IID_NULL), ctypes.cast(names, ctypes.c_void_p),
+               1, 0, ctypes.byref(dispid))
+    if hr < 0:
+        raise _ComError("GetIDsOfNames(%s)" % name, hr)
+
+    keep = []
+    n = len(args)
+    arr = (_ComVariant * (n if n else 1))()
+    for i, value in enumerate(args):
+        var = _ComVariant()
+        if isinstance(value, bool):
+            var.vt = _COM_VT_BOOL
+            var.val.boolVal = -1 if value else 0
+        elif isinstance(value, int):
+            var.vt = _COM_VT_I4
+            var.val.lVal = value
+        elif isinstance(value, float):
+            var.vt = _COM_VT_R8
+            var.val.doubleVal = value
+        elif isinstance(value, str):
+            b = oleaut32.SysAllocString(value)
+            keep.append(b)
+            var.vt = _COM_VT_BSTR
+            var.val.bstrVal = b
+        elif isinstance(value, _ComPtr):
+            var.vt = _COM_VT_DISPATCH
+            var.val.pdispVal = value.ptr
+        elif value is None:
+            var.vt = _COM_VT_ERROR
+            var.val.lVal = -2147352572  # DISP_E_PARAMNOTFOUND
+        else:
+            raise TypeError("unsupported variant %r" % (type(value),))
+        arr[n - 1 - i] = var
+
+    params = _ComDispParams()
+    params.rgvarg = ctypes.cast(arr, ctypes.c_void_p) if n else None
+    params.cArgs = n
+    named = (ctypes.c_int32 * 1)(_COM_DISPID_PROPERTYPUT)
+    if prop_put and n == 1:
+        params.rgdispidNamedArgs = ctypes.cast(named, ctypes.c_void_p)
+        params.cNamedArgs = 1
+
+    fn_inv = _com_fn(
+        ptr, 6, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint16,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    )
+    result = _ComVariant()
+    try:
+        for _attempt in range(20):
+            hr = fn_inv(
+                ptr, dispid.value, ctypes.byref(_COM_IID_NULL), 0, flags,
+                ctypes.byref(params),
+                ctypes.byref(result) if want_result else None, None, None,
+            )
+            if (hr & 0xFFFFFFFF) not in _COM_RETRY_HRS:
+                break
+            time.sleep(0.05)
+    finally:
+        for b in keep:
+            if b:
+                oleaut32.SysFreeString(b)
+    if hr < 0:
+        raise _ComError("Invoke(%s flags=%d)" % (name, flags), hr)
+    if not want_result:
+        return None
+    if result.vt == _COM_VT_DISPATCH:
+        return _ComPtr(result.val.pdispVal)
+    if result.vt == _COM_VT_BSTR:
+        s = ctypes.wstring_at(result.val.bstrVal) if result.val.bstrVal else ""
+        oleaut32.SysFreeString(result.val.bstrVal)
+        return s
+    if result.vt == _COM_VT_BOOL:
+        return bool(result.val.boolVal)
+    if result.vt == _COM_VT_I4:
+        return result.val.lVal
+    if result.vt == 0:
+        return None
+    return result
+
+
+def _com_get(obj: _ComPtr, name: str):
+    return _com_invoke(obj.ptr, name, _COM_DISPATCH_PROPERTYGET, want_result=True)
+
+
+def _com_put(obj: _ComPtr, name: str, value) -> None:
+    _com_invoke(obj.ptr, name, _COM_DISPATCH_PROPERTYPUT, value, prop_put=True)
+
+
+def _com_method(obj: _ComPtr, name: str, *args, want_result: bool = False):
+    return _com_invoke(obj.ptr, name, _COM_DISPATCH_METHOD, *args, want_result=want_result)
+
+
+def _process_pids(exe_name: str) -> set:
+    if os.name != "nt":
+        return set()
+    try:
+        k32 = ctypes.windll.kernel32
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ProcessID", ctypes.c_uint32),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", ctypes.c_uint32),
+                ("cntThreads", ctypes.c_uint32),
+                ("th32ParentProcessID", ctypes.c_uint32),
+                ("pcPriClassBase", ctypes.c_int32),
+                ("dwFlags", ctypes.c_uint32),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.Process32FirstW.restype = ctypes.c_int
+        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.Process32NextW.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+        invalid = ctypes.c_void_p(-1).value
+        if not snap or snap == invalid:
+            return set()
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(pe)
+            exe_low = exe_name.lower()
+            out = set()
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                if pe.szExeFile.lower() == exe_low:
+                    out.add(int(pe.th32ProcessID))
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+            return out
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return set()
+
+
+def _winword_pids() -> set:
+    return _process_pids("winword.exe")
+
+
+def _terminate_pid(pid: int) -> bool:
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k32.TerminateProcess.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        h = k32.OpenProcess(0x0001, False, int(pid))
+        if h:
+            try:
+                k32.TerminateProcess(h, 1)
+            finally:
+                k32.CloseHandle(h)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _word_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
+    ole32, _oleaut32 = _com_api()
+    hr_init = ole32.CoInitializeEx(None, _COM_COINIT_APARTMENTTHREADED)
+    if hr_init < 0:
+        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 0xFFFFFFFF)
+    app = docs = doc = None
+    try:
+        app = _com_create(ole32, "Word.Application")
+        _com_put(app, "Visible", False)
+        _com_put(app, "DisplayAlerts", 0)
+        _com_put(app, "AutomationSecurity", 3)  # msoAutomationSecurityForceDisable
+        docs = _com_get(app, "Documents")
+        doc = _com_method(docs, "Open", src, False, True, want_result=True)
+        try:
+            aw = _com_get(doc, "ActiveWindow")
+            try:
+                hwnd = _com_get(aw, "Hwnd")
+                if isinstance(hwnd, int) and hwnd:
+                    pid = ctypes.c_uint32(0)
+                    ctypes.windll.user32.GetWindowThreadProcessId(
+                        ctypes.c_void_p(hwnd), ctypes.byref(pid)
+                    )
+                    if pid.value and int(pid.value) not in state.get("existing_pids", set()):
+                        state["pid"] = int(pid.value)
+            finally:
+                aw.release()
+        except Exception:
+            pass
+        _com_method(doc, "SaveAs2", dst, 16)  # wdFormatXMLDocument -> .docx
+        _com_method(doc, "Close", 0)
+        doc.release()
+        doc = None
+        _com_method(app, "Quit", 0)
+        app.release()
+        app = None
+        return True, ""
+    except _ComError as e:
+        return False, str(e)
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+    finally:
+        if doc is not None:
+            try:
+                _com_method(doc, "Close", 0)
+            except Exception:
+                pass
+            doc.release()
+        if docs is not None:
+            docs.release()
+        if app is not None:
+            try:
+                _com_method(app, "Quit", 0)
+            except Exception:
+                pass
+            app.release()
+        try:
+            ole32.CoUninitialize()
+        except Exception:
+            pass
+
+
+def _excel_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
+    ole32, _oleaut32 = _com_api()
+    hr_init = ole32.CoInitializeEx(None, _COM_COINIT_APARTMENTTHREADED)
+    if hr_init < 0:
+        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 0xFFFFFFFF)
+    app = wbs = wb = None
+    try:
+        app = _com_create(ole32, "Excel.Application")
+        _com_put(app, "Visible", False)
+        _com_put(app, "DisplayAlerts", False)
+        _com_put(app, "AutomationSecurity", 3)  # msoAutomationSecurityForceDisable
+        try:
+            hwnd = _com_get(app, "Hwnd")
+            if isinstance(hwnd, int) and hwnd:
+                pid = ctypes.c_uint32(0)
+                ctypes.windll.user32.GetWindowThreadProcessId(
+                    ctypes.c_void_p(hwnd), ctypes.byref(pid)
+                )
+                if pid.value and int(pid.value) not in state.get("existing_pids", set()):
+                    state["pid"] = int(pid.value)
+        except Exception:
+            pass
+        wbs = _com_get(app, "Workbooks")
+        # Filename, UpdateLinks=0, ReadOnly=True
+        wb = _com_method(wbs, "Open", src, 0, True, want_result=True)
+        _com_method(wb, "SaveAs", dst, 51)  # xlOpenXMLWorkbook -> .xlsx
+        _com_method(wb, "Close", False)
+        wb.release()
+        wb = None
+        _com_method(app, "Quit")
+        app.release()
+        app = None
+        return True, ""
+    except _ComError as e:
+        return False, str(e)
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+    finally:
+        if wb is not None:
+            try:
+                _com_method(wb, "Close", False)
+            except Exception:
+                pass
+            wb.release()
+        if wbs is not None:
+            wbs.release()
+        if app is not None:
+            try:
+                _com_method(app, "Quit")
+            except Exception:
+                pass
+            app.release()
+        try:
+            ole32.CoUninitialize()
+        except Exception:
+            pass
+
+
+def _office_convert_exec(core, src: str, dst: str, timeout: int,
+                         exe_name: str, label: str) -> Tuple[bool, str]:
+    result = {}
+    before = _process_pids(exe_name)
+    state = {"existing_pids": set(before)}
+
+    def worker():
+        try:
+            result["ok"], result["err"] = core(src, dst, state)
+        except Exception as e:
+            result["ok"], result["err"] = False, "%s: %s" % (type(e).__name__, e)
+
+    th = threading.Thread(target=worker, name="%s-convert" % label.lower(), daemon=True)
+    th.start()
+    th.join(timeout)
+    if th.is_alive():
+        killed = False
+        pid = state.get("pid")
+        if pid:
+            killed = _terminate_pid(pid)
+        if not killed:
+            for p in (_process_pids(exe_name) - before):
+                _terminate_pid(p)
+        th.join(2.0)
+        return False, "%s quá thời gian chờ (%d giây)" % (label, timeout)
+    return bool(result.get("ok")), result.get("err", "lỗi không rõ")
+
+
+def _word_convert_exec(src: str, dst: str, timeout: int) -> Tuple[bool, str]:
+    return _office_convert_exec(_word_convert_core, src, dst, timeout, "winword.exe", "Word")
+
+
+def _excel_convert_exec(src: str, dst: str, timeout: int) -> Tuple[bool, str]:
+    return _office_convert_exec(_excel_convert_core, src, dst, timeout, "excel.exe", "Excel")
+
+
+def _office_path_ok(path: str) -> bool:
+    ap = os.path.abspath(path)
+    return len(ap) < 240 and not ap.startswith("\\\\?\\")
+
+
+def _office_convert_staged(src: str, dst: str, timeout: int, runner,
+                           out_suffix: str) -> Tuple[bool, str]:
+    stage_dir = None
+    try:
+        src_abs = os.path.abspath(src)
+        dst_abs = os.path.abspath(dst)
+        src_ok = _office_path_ok(src_abs)
+        dst_ok = _office_path_ok(dst_abs)
+        use_src = src_abs
+        use_dst = dst_abs
+        if not src_ok or not dst_ok:
+            # Word/Excel COM không nhận path \\?\ hay quá MAX_PATH: chuyển qua path ngắn
+            stage_dir = tempfile.mkdtemp(prefix="docr_o_")
+            if not src_ok:
+                ext = os.path.splitext(src_abs)[1].lower()
+                if ext not in (".doc", ".docx", ".docm", ".rtf",
+                               ".xls", ".xlsx", ".xlsm", ".xlsb"):
+                    ext = ".doc" if out_suffix == ".docx" else ".xls"
+                use_src = os.path.join(stage_dir, "in" + ext)
+                shutil.copy2(hp(src_abs), use_src)
+            if not dst_ok:
+                use_dst = os.path.join(stage_dir, "out" + out_suffix)
+        ok, err = runner(use_src, use_dst, timeout)
+        if ok and use_dst != dst_abs:
+            with open(use_dst, "rb") as f:
+                data = f.read()
+            ensure_writable(dst_abs)
+            with open(hp(dst_abs), "wb") as f:
+                f.write(data)
+        return ok, err
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+    finally:
+        if stage_dir:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def word_convert(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
     if os.name != "nt":
         return False, "Word COM chỉ có trên Windows"
-    import base64
-    payload = base64.b64encode(WORD_PS.encode("utf-16-le")).decode("ascii")
-    env = dict(os.environ)
-    env["DOCR_SRC"] = hp(src)
-    env["DOCR_DST"] = hp(dst)
-    try:
-        cp = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-EncodedCommand", payload],
-            capture_output=True, timeout=timeout, env=env, text=True,
-            encoding="utf-8", errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except FileNotFoundError:
-        return False, "không tìm thấy powershell"
-    except subprocess.TimeoutExpired:
-        return False, "Word quá thời gian chờ"
-    if cp.returncode != 0 or not os.path.exists(hp(dst)):
-        err = (cp.stderr or cp.stdout or "").strip().splitlines()
-        return False, err[-1] if err else f"mã lỗi {cp.returncode}"
-    return True, ""
+    return _office_convert_staged(src, dst, timeout, _word_convert_exec, ".docx")
+
+
+def excel_convert(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
+    if os.name != "nt":
+        return False, "Excel COM chỉ có trên Windows"
+    return _office_convert_staged(src, dst, timeout, _excel_convert_exec, ".xlsx")
 
 
 # --------------------------------------------------------------------------- #
@@ -1452,8 +2028,8 @@ def word_convert(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
 class Stats:
     scanned: int = 0
     repaired: int = 0        # .docx chứa nội dung docm -> sửa tại chỗ
-    renamed: int = 0         # .docm / .doc (package OOXML) -> .docx
-    converted: int = 0       # .doc nhị phân -> .docx qua Word
+    renamed: int = 0         # .docm / .doc / .xls (package OOXML) / .xlsm -> .docx/.xlsx
+    converted: int = 0       # .doc/.xls nhị phân -> .docx/.xlsx qua Word/Excel COM
     clean: int = 0
     failed: int = 0
     skipped: int = 0
@@ -1514,11 +2090,11 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
         return
     if f.kind == "encrypted":
         stats.skipped += 1
-        log(f"{rel}: file mã hoá bằng mật khẩu, không xử lý được (mở bằng Word rồi Save As .docx)", "skip")
+        log(f"{rel}: file mã hoá bằng mật khẩu, không xử lý được (mở bằng Word/Excel rồi Save As)", "skip")
         return
 
     if f.kind == "clean":
-        if f.family == "excel":
+        if f.family == "excel" and f.ext == ".xlsm":
             stats.clean += 1
             log(f"{rel}: đã là xlsm sạch — giữ nguyên", "skip")
             return
@@ -1546,23 +2122,26 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
         return
 
     try:
-        # .doc nhị phân: convert qua Word (macro disabled), rồi hậu kiểm gỡ macro sót
+        # .doc/.xls nhị phân hoặc .xls định dạng cũ: convert qua Word/Excel (macro disabled)
         if f.kind == "legacy":
-            # Word ghi ra file tạm cùng thư mục rồi mới thay vào đích
+            is_excel = (f.family == "excel")
+            # COM ghi ra file tạm cùng thư mục rồi mới thay vào đích
             d = os.path.dirname(hp(target)) or "."
-            fd, tmp_dst = tempfile.mkstemp(prefix=".docr_w_", suffix=".docx", dir=d)
+            suffix = ".xlsx" if is_excel else ".docx"
+            prefix = ".docr_x_" if is_excel else ".docr_w_"
+            fd, tmp_dst = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=d)
             os.close(fd)
             os.unlink(tmp_dst)
-            ok, err = word_convert(path, tmp_dst)
+            ok, err = (excel_convert if is_excel else word_convert)(path, tmp_dst)
             if not ok:
                 try:
                     os.unlink(tmp_dst)
                 except OSError:
                     pass
                 stats.failed += 1
-                log(f"{rel}: convert .doc thất bại — {err}", "err")
+                log(f"{rel}: convert {f.ext} thất bại — {err}", "err")
                 return
-            # Word có thể để lại macro nếu nguồn là docm-đổi-đuôi
+            # COM có thể để lại macro nếu nguồn là OOXML đổi đuôi -> hậu kiểm gỡ sót
             try:
                 with open(hp(tmp_dst), "rb") as fh:
                     raw = fh.read()
@@ -1570,9 +2149,10 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
                     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
                         if any(n.lower().startswith(DROP_PART_PREFIX) for n in zf.namelist()):
                             st = BuildStats()
-                            _write_atomic(tmp_dst, build_clean_package(raw, st))
+                            _write_atomic(tmp_dst, build_clean_package(
+                                raw, st, family=f.family, main_part=f.main_part))
             except Exception as e:
-                log(f"{rel}: hậu kiểm docx lỗi — {e}", "warn")
+                log(f"{rel}: hậu kiểm {suffix.lstrip('.')} lỗi — {e}", "warn")
             if backup:
                 quarantine_copy(path, root, qdir)
             ensure_writable(target)
@@ -1582,7 +2162,8 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
                 ensure_writable(path)
                 os.remove(hp(path))
             stats.converted += 1
-            log(f"{rel}: .doc -> {os.path.basename(target)} (Word, macro disabled)", "ok")
+            app_label = "Excel" if is_excel else "Word"
+            log(f"{rel}: {f.ext} -> {os.path.basename(target)} ({app_label}, macro disabled)", "ok")
             okv, probs = validate_package(target)
             if not okv:
                 stats.failed += 1
@@ -1650,7 +2231,10 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
                 f"{f' ({detail})' if detail else ''}", "ok")
         elif f.family == "excel":
             stats.renamed += 1
-            log(f"{rel}: {f.ext} -> {os.path.basename(target)} (bỏ toàn bộ macro m0yv)"
+            why = ("bỏ toàn bộ macro m0yv"
+                   if (f.m0yv or f.payload_parts or f.customui_parts)
+                   else "chuẩn hoá OOXML")
+            log(f"{rel}: {f.ext} -> {os.path.basename(target)} ({why})"
                 f"{f' ({detail})' if detail else ''}", "ok")
         elif f.ext != WORD_EXT_OUT:
             stats.renamed += 1
@@ -1752,7 +2336,7 @@ def scan_roots(roots: List[str], *, backup: bool, qdir: Optional[str],
                 continue
         log(f"=== {base_dir}")
         files = list(iter_files(root, [q] if (backup and q) else []))
-        log(f"    {len(files)} file .docx/.docm/.doc/.xlsm")
+        log(f"    {len(files)} file .docx/.docm/.doc/.xlsm/.xls")
         for p in files:
             process_file(p, base_dir, backup=backup, qdir=q,
                          log=log, stats=stats, dry_run=False)

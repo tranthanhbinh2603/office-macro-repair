@@ -37,14 +37,16 @@ https://github.com/tranthanhbinh2603/office-macro-repair/releases/latest/downloa
 | `.xlsm` chỉ có macro m0yv | bỏ toàn bộ macro, dựng lại thành `.xlsx`, xoá file `.xlsm` gốc |
 | `.xlsm` không có dấu hiệu m0yv | giữ nguyên, không chuyển thành `.xlsx` |
 | `.doc` mà thực chất là package OOXML (docm/docx đổi đuôi) | dựng lại thành `.docx`, xoá file `.doc` gốc |
-| `.doc` nhị phân (OLE/CFB) | convert qua Word COM với `AutomationSecurity = 3` (macro bị disable tuyệt đối) |
+| `.doc` nhị phân (OLE/CFB) | convert qua Word COM trực tiếp (ctypes, không cần PowerShell) với `AutomationSecurity = 3` (macro bị disable tuyệt đối) → `.docx`, xoá `.doc` gốc |
+| `.xls` mà thực chất là package OOXML (xlsx/xlsm đổi đuôi) | dựng lại thành `.xlsx` (hoặc `.xlsm` nếu có VBA thật + m0yv), xoá file `.xls` gốc |
+| `.xls` nhị phân (OLE/CFB) hoặc `.xls` định dạng cũ (XML/HTML/TSV) | convert qua Excel COM trực tiếp (ctypes, không cần PowerShell) với `AutomationSecurity = 3` (macro bị disable tuyệt đối) → `.xlsx`, xoá `.xls` gốc |
 | `.docx` đã sạch | không đụng tới |
 | `.rtf`, `.dotx`, `.dotm`, `.pdf`, `.xlsx`… | **bỏ qua hoàn toàn** (kể cả khi truyền trực tiếp 1 file) |
 | file 1,5 KB chỉ có `drs/` (stub không có `word/document.xml`) | báo `FILE RỖNG, không sửa` |
 
 Mặc định: **quét toàn bộ ổ đĩa cố định/removable nếu không truyền đường dẫn**, **luôn quét đệ quy**,
 **không tạo thư mục sao lưu** (chỉ backup khi có `--quarantine DIR`), ghi đè tại chỗ (atomic),
-luôn convert `.doc` nhị phân qua Word và luôn in log.
+luôn convert `.doc`/`.xls` nhị phân qua Word/Excel và luôn in log.
 
 ## Dùng
 
@@ -69,7 +71,7 @@ luôn convert `.doc` nhị phân qua Word và luôn in log.
 
 Chỉ còn các tuỳ chọn: `PATH ...` (không bắt buộc), `--quarantine DIR`, `--version`, `-h/--help`.
 Đã bỏ `--backup`, `--no-backup`, `--dry-run`, `--inspect`, `--no-recursive`, `--no-word`, `--quiet`:
-luôn quét đệ quy, luôn convert `.doc` nhị phân qua Word, luôn in log, không có chế độ xem trước/chẩn đoán.
+luôn quét đệ quy, luôn convert `.doc`/`.xls` nhị phân qua Word/Excel, luôn in log, không có chế độ xem trước/chẩn đoán.
 
 Exit code `0` khi không có file lỗi, `1` khi có file lỗi/không đọc được/convert thất bại, `2` khi sai tham số
 hoặc không tìm thấy ổ đĩa. EXE là ứng dụng console nên PowerShell/CMD chờ chạy xong và trả exit code trực tiếp.
@@ -104,7 +106,9 @@ Sửa: main content-type trong `[Content_Types].xml` → `document.main+xml` (ho
 
 Giữ nguyên: `word/document.xml` **không đổi một byte nào** → text, bảng, style, ảnh, header/footer,
 section, page setup y nguyên. `word/embeddings/*` và `word/activeX/*` cũng được giữ (được tham chiếu
-inline, xoá sẽ làm Word báo unreadable content) — tool chỉ in cảnh báo.
+inline, xoá sẽ làm Word báo unreadable content). Part nhúng Equation/MathType/PBrush và workbook
+OOXML không macro được nhận diện là an toàn nên giữ nguyên im lặng; part nhúng lạ/ActiveX/có macro
+mới in cảnh báo.
 
 Sau khi ghi: mở lại zip, kiểm tra CRC từng entry, parse mọi `.xml`/`.rels`, xác nhận main content-type
 và không còn part thực thi. Ghi ra file tạm cùng thư mục rồi `os.replace` → không bao giờ để lại file dở.
@@ -112,7 +116,7 @@ Chạy lại lần 2 không ghi gì (idempotent). Hỗ trợ Unicode/tiếng Vi�
 
 ## Giới hạn
 
-- `.doc` nhị phân cần Word cài trên máy; không có Word thì báo lỗi rõ, không sửa bừa.
+- `.doc`/`.xls` nhị phân cần Word/Excel cài trên máy; không có Word/Excel (hoặc COM chưa đăng ký) thì báo lỗi rõ, không sửa bừa. Không cần PowerShell.
 - File `.xlsx` (không có macro) bỏ qua; chỉ xử lý `.xlsm`.
 - File mã hoá bằng mật khẩu: không xử lý (báo rõ), phải mở bằng Word rồi Save As.
 - File stub chỉ có `drs/e2oDoc.xml` + `drs/downrev.xml`: **không có `word/document.xml`, không có text**
@@ -143,7 +147,7 @@ python -m pip install -U nuitka zstandard olefile
 python -m nuitka --standalone --onefile --zig `
   --windows-console-mode=force --windows-icon-from-ico=assets/app.ico `
   --windows-company-name=BINH --windows-product-name="Office Macro Repair" `
-  --windows-file-version=1.5.0.0 --windows-product-version=1.5.0.0 `
+  --windows-file-version=1.5.1.0 --windows-product-version=1.5.1.0 `
   --windows-file-description="Office Macro Repair - Word/Excel macro cleaner" `
   --include-package=olefile `
   --include-windows-runtime-dlls=no --assume-yes-for-downloads `
