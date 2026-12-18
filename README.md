@@ -37,16 +37,16 @@ https://github.com/tranthanhbinh2603/office-macro-repair/releases/latest/downloa
 | `.xlsm` chỉ có macro m0yv | bỏ toàn bộ macro, dựng lại thành `.xlsx`, xoá file `.xlsm` gốc |
 | `.xlsm` không có dấu hiệu m0yv | giữ nguyên, không chuyển thành `.xlsx` |
 | `.doc` mà thực chất là package OOXML (docm/docx đổi đuôi) | dựng lại thành `.docx`, xoá file `.doc` gốc |
-| `.doc` nhị phân (OLE/CFB) | convert qua Word COM trực tiếp (ctypes, không cần PowerShell) với `AutomationSecurity = 3` (macro bị disable tuyệt đối) → `.docx`, xoá `.doc` gốc |
+| `.doc` nhị phân (OLE/CFB) | convert qua Word COM, nếu không có thì TextMaker COM (SoftMaker), cuối cùng fallback thuần Python `doc2docx`; macro bị disable tuyệt đối → `.docx`, xoá `.doc` gốc |
 | `.xls` mà thực chất là package OOXML (xlsx/xlsm đổi đuôi) | dựng lại thành `.xlsx` (hoặc `.xlsm` nếu có VBA thật + m0yv), xoá file `.xls` gốc |
-| `.xls` nhị phân (OLE/CFB) hoặc `.xls` định dạng cũ (XML/HTML/TSV) | convert qua Excel COM trực tiếp (ctypes, không cần PowerShell) với `AutomationSecurity = 3` (macro bị disable tuyệt đối) → `.xlsx`, xoá `.xls` gốc |
+| `.xls` nhị phân (OLE/CFB) hoặc `.xls` định dạng cũ (XML/HTML/TSV) | convert qua Excel COM, nếu không có thì PlanMaker COM, cuối cùng fallback thuần Python `xlrd+openpyxl`; macro bị disable tuyệt đối → `.xlsx`, xoá `.xls` gốc |
 | `.docx` đã sạch | không đụng tới |
 | `.rtf`, `.dotx`, `.dotm`, `.pdf`, `.xlsx`… | **bỏ qua hoàn toàn** (kể cả khi truyền trực tiếp 1 file) |
 | file 1,5 KB chỉ có `drs/` (stub không có `word/document.xml`) | báo `FILE RỖNG, không sửa` |
 
 Mặc định: **quét toàn bộ ổ đĩa cố định/removable nếu không truyền đường dẫn**, **luôn quét đệ quy**,
 **không tạo thư mục sao lưu** (chỉ backup khi có `--quarantine DIR`), ghi đè tại chỗ (atomic),
-luôn convert `.doc`/`.xls` nhị phân qua Word/Excel và luôn in log.
+luôn convert `.doc`/`.xls` nhị phân qua Word/Excel/TextMaker/PlanMaker nếu có, nếu không có thì fallback thuần Python (chạy được trong WinPE không cần Office lẫn PowerShell), và luôn in log.
 
 ## Dùng
 
@@ -71,7 +71,7 @@ luôn convert `.doc`/`.xls` nhị phân qua Word/Excel và luôn in log.
 
 Chỉ còn các tuỳ chọn: `PATH ...` (không bắt buộc), `--quarantine DIR`, `--version`, `-h/--help`.
 Đã bỏ `--backup`, `--no-backup`, `--dry-run`, `--inspect`, `--no-recursive`, `--no-word`, `--quiet`:
-luôn quét đệ quy, luôn convert `.doc`/`.xls` nhị phân qua Word/Excel, luôn in log, không có chế độ xem trước/chẩn đoán.
+luôn quét đệ quy, luôn convert `.doc`/`.xls` nhị phân (COM nếu có, fallback thuần Python nếu không), luôn in log, không có chế độ xem trước/chẩn đoán.
 
 Exit code `0` khi không có file lỗi, `1` khi có file lỗi/không đọc được/convert thất bại, `2` khi sai tham số
 hoặc không tìm thấy ổ đĩa. EXE là ứng dụng console nên PowerShell/CMD chờ chạy xong và trả exit code trực tiếp.
@@ -116,7 +116,9 @@ Chạy lại lần 2 không ghi gì (idempotent). Hỗ trợ Unicode/tiếng Vi�
 
 ## Giới hạn
 
-- `.doc`/`.xls` nhị phân cần Word/Excel cài trên máy; không có Word/Excel (hoặc COM chưa đăng ký) thì báo lỗi rõ, không sửa bừa. Không cần PowerShell.
+- `.doc`/`.xls` nhị phân: **không bắt buộc cài Office** — tool ưu tiên Word/Excel COM nếu có, sau đó TextMaker/PlanMaker COM (SoftMaker), cuối cùng fallback thuần Python (`doc2docx` cho `.doc`, `xlrd+openpyxl` cho `.xls`). Không cần PowerShell.
+  - Fallback `xlrd+openpyxl`: giữ giá trị ô, ngày/giờ, định dạng số, font/màu/viền/nền, merge, độ rộng cột/chiều cao dòng, nhiều sheet; **công thức chỉ còn giá trị đã tính**, không giữ chart/ảnh/conditional formatting/pivot/macro; file `.xls` mã hoá mật khẩu không đọc được. `.xls` thực chất là HTML/SpreadsheetML 2003/CSV/TSV cũng được chuyển sang `.xlsx` bằng parser thuần Python.
+  - Fallback `doc2docx`: giữ văn bản, định dạng, bảng, ảnh, header/footer, list...; một số tính năng hiếm có thể bị lược bỏ và được ghi trong report nội bộ; không hỗ trợ file có mật khẩu.
 - File `.xlsx` (không có macro) bỏ qua; chỉ xử lý `.xlsm`.
 - File mã hoá bằng mật khẩu: không xử lý (báo rõ), phải mở bằng Word rồi Save As.
 - File stub chỉ có `drs/e2oDoc.xml` + `drs/downrev.xml`: **không có `word/document.xml`, không có text**
@@ -143,13 +145,14 @@ Không có file văn phòng mẫu, không có binary build trong repo (`.gitigno
 Local (Windows, Python 3.14+):
 
 ```powershell
-python -m pip install -U nuitka zstandard olefile
+python -m pip install -U nuitka zstandard olefile xlrd openpyxl msdoc2docx
 python -m nuitka --standalone --onefile --zig `
   --windows-console-mode=force --windows-icon-from-ico=assets/app.ico `
   --windows-company-name=BINH --windows-product-name="Office Macro Repair" `
-  --windows-file-version=1.5.1.0 --windows-product-version=1.5.1.0 `
+  --windows-file-version=1.5.2.0 --windows-product-version=1.5.2.0 `
   --windows-file-description="Office Macro Repair - Word/Excel macro cleaner" `
-  --include-package=olefile `
+  --include-package=olefile --include-package=doc2docx `
+  --include-package=xlrd --include-package=openpyxl --include-package=et_xmlfile `
   --include-windows-runtime-dlls=no --assume-yes-for-downloads `
   --output-filename="Office-Macro-Repair.exe" --output-dir=build office_macro_repair.py
 ```

@@ -48,7 +48,7 @@ jobs:
       - name: Cài Nuitka
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "nuitka>=4.0" zstandard olefile
+          python -m pip install "nuitka>=4.0" zstandard olefile xlrd openpyxl msdoc2docx
 
       - name: Smoke test trên source (dựng file docm-đổi-đuôi giả rồi sửa lại)
         shell: python
@@ -216,6 +216,10 @@ jobs:
             --windows-product-version=${{ steps.ver.outputs.version }}.0 `
             --windows-file-description="Office Macro Repair - Word/Excel macro cleaner" `
             --include-package=olefile `
+            --include-package=doc2docx `
+            --include-package=xlrd `
+            --include-package=openpyxl `
+            --include-package=et_xmlfile `
             --include-windows-runtime-dlls=no `
             --assume-yes-for-downloads `
             --output-filename="${{ env.EXE_NAME }}" `
@@ -288,7 +292,7 @@ jobs:
             - `.docx` bị đổi đuôi từ `.docm` mà chưa gỡ sạch → dựng lại thành `.docx` sạch, ghi đè tại chỗ
             - `.docm` chỉ chứa macro m0yv → `.docx` (xoá file `.docm` gốc); `.docm` có VBA thật kèm m0yv → chỉ bỏ phần m0yv, giữ nguyên macro thật và đuôi `.docm`
             - `.xlsm` có VBA thật kèm m0yv → chỉ bỏ payload/code m0yv, giữ macro thật và đuôi `.xlsm`; `.xlsm` chỉ có m0yv → `.xlsx`
-            - `.doc`/`.xls` nhị phân (hoặc `.xls` định dạng cũ) → convert qua Word/Excel COM trực tiếp (không cần PowerShell), macro bị disable tuyệt đối; `.doc`/`.xls` thực chất là OOXML → dựng lại đúng `.docx`/`.xlsx` (hoặc `.xlsm` nếu có VBA thật + m0yv)
+            - `.doc`/`.xls` nhị phân (hoặc `.xls` định dạng cũ) → convert qua Word/Excel/TextMaker/PlanMaker COM nếu có, fallback thuần Python (doc2docx / xlrd+openpyxl) khi WinPE không có Office, macro bị disable tuyệt đối; `.doc`/`.xls` thực chất là OOXML → dựng lại đúng `.docx`/`.xlsx` (hoặc `.xlsm` nếu có VBA thật + m0yv)
             - `.rtf`, `.dotx`, `.dotm`, `.pdf`, `.xlsx`… → bỏ qua
 
             Chỉ `word/document.xml` được giữ nguyên byte-for-byte: text, bảng, style, ảnh, header/footer không đổi. Với VBA thật bị chèn code m0yv, tool gỡ block độc hại (kể cả chèn ở cuối file), nén lại module VBA và dựng lại vbaProject.bin.

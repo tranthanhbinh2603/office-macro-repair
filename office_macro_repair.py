@@ -11,13 +11,13 @@ office_macro_repair.py — xử lý .docx/.docm/.doc (Word) và .xlsm (Excel), t
      nếu có VBA thật + m0yv).
   3. .doc
      - nếu thực chất là package OOXML (docm/docx bị đổi đuôi) -> dựng lại, ra .docx.
-     - nếu là .doc nhị phân (OLE/CFB) -> convert qua Word COM (ctypes IDispatch trực
-       tiếp, không cần PowerShell) với macro bị disable tuyệt đối (AutomationSecurity = 3).
+     - nếu là .doc nhị phân (OLE/CFB) -> thử Word COM rồi TextMaker COM (nếu có),
+       cuối cùng fallback thuần Python doc2docx — chạy được cả WinPE không có Office.
   4. .xls (Excel cũ)
      - nếu thực chất là package OOXML (xlsx/xlsm đổi đuôi) -> dựng lại đúng .xlsx/.xlsm.
      - nếu là .xls nhị phân (OLE/CFB) hoặc định dạng Excel cũ khác (XML/HTML/TSV đổi
-       đuôi .xls) -> convert qua Excel COM (ctypes IDispatch trực tiếp, không cần
-       PowerShell) với AutomationSecurity = 3 (macro bị disable tuyệt đối) ra .xlsx sạch.
+       đuôi .xls) -> thử Excel COM rồi PlanMaker COM (nếu có), cuối cùng fallback
+       thuần Python xlrd+openpyxl -> .xlsx sạch, chạy được cả WinPE không có Office.
   5. .xlsm có m0yv + VBA thật -> bỏ phần m0yv, giữ VBA thật và giữ .xlsm.
      .xlsm chỉ có macro m0yv -> bỏ hết macro, ra .xlsx.
      .xlsm không có dấu hiệu m0yv -> giữ nguyên.
@@ -72,7 +72,7 @@ except Exception:
 # định danh ứng dụng (CI đọc 2 hằng số này để build + đặt tag release)
 # --------------------------------------------------------------------------- #
 APP_NAME = "Office Macro Repair"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 
 # --------------------------------------------------------------------------- #
 # hằng số định dạng
@@ -1499,9 +1499,10 @@ def validate_package(path: str) -> Tuple[bool, List[str]]:
 
 
 # --------------------------------------------------------------------------- #
-# convert .doc nhị phân qua Word COM (macro bị disable tuyệt đối)
-# Gọi IDispatch trực tiếp bằng ctypes — không cần PowerShell/pywin32, chạy được
-# cả trong WinPE không có PowerShell.
+# convert .doc/.xls nhị phân (macro bị disable tuyệt đối)
+#   - COM trực tiếp bằng ctypes (Word/Excel nếu có; TextMaker/PlanMaker của
+#     SoftMaker nếu có) — không cần PowerShell/pywin32, chạy được trong WinPE.
+#   - Fallback thuần Python khi không có Office: doc2docx (.doc) và xlrd+openpyxl (.xls).
 # --------------------------------------------------------------------------- #
 _COM_VT_I4 = 3
 _COM_VT_R8 = 5
@@ -1774,10 +1775,13 @@ def _process_pids(exe_name: str) -> set:
             pe = PROCESSENTRY32W()
             pe.dwSize = ctypes.sizeof(pe)
             exe_low = exe_name.lower()
+            prefix = "." not in exe_low
             out = set()
             ok = k32.Process32FirstW(snap, ctypes.byref(pe))
             while ok:
-                if pe.szExeFile.lower() == exe_low:
+                ename = pe.szExeFile.lower()
+                match = ename.startswith(exe_low) if prefix else (ename == exe_low)
+                if match:
                     out.add(int(pe.th32ProcessID))
                 ok = k32.Process32NextW(snap, ctypes.byref(pe))
             return out
@@ -2009,16 +2013,886 @@ def _office_convert_staged(src: str, dst: str, timeout: int, runner,
             shutil.rmtree(stage_dir, ignore_errors=True)
 
 
-def word_convert(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
+def _progid_available(progid: str) -> bool:
     if os.name != "nt":
-        return False, "Word COM chỉ có trên Windows"
-    return _office_convert_staged(src, dst, timeout, _word_convert_exec, ".docx")
+        return False
+    try:
+        ole32, _ = _com_api()
+        hr_init = ole32.CoInitializeEx(None, _COM_COINIT_APARTMENTTHREADED)
+        try:
+            clsid = _ComGuid()
+            return ole32.CLSIDFromProgID(progid, ctypes.byref(clsid)) >= 0
+        finally:
+            if hr_init >= 0:
+                try:
+                    ole32.CoUninitialize()
+                except Exception:
+                    pass
+    except Exception:
+        return False
+
+
+def _app_root(app: _ComPtr):
+    """Trả (root, extra_ref): TextMaker/PlanMaker có thể bọc Application trong property Application."""
+    try:
+        maybe = _com_get(app, "Application")
+        if isinstance(maybe, _ComPtr) and maybe.ptr:
+            if maybe.ptr == app.ptr:
+                maybe.release()
+                return app, None
+            return maybe, maybe
+    except Exception:
+        pass
+    return app, None
+
+
+def _textmaker_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
+    """SoftMaker TextMaker OLE Automation: .doc -> .docx (tmFormatOpenXML = 17).
+
+    Nếu TextMaker đang chạy sẵn, CreateObject sẽ gắn vào instance đó; chỉ đóng đúng
+    tài liệu mình mở và KHÔNG gọi Quit để không đụng tài liệu người dùng đang mở.
+    """
+    ole32, _oleaut32 = _com_api()
+    hr_init = ole32.CoInitializeEx(None, _COM_COINIT_APARTMENTTHREADED)
+    if hr_init < 0:
+        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 0xFFFFFFFF)
+    owns = not state.get("existing_pids")
+    app = root = extra_root = docs = doc = None
+    try:
+        app = _com_create(ole32, "TextMaker.Application")
+        root, extra_root = _app_root(app)
+        docs = _com_get(root, "Documents")
+        doc = _com_method(docs, "Open", src, False, want_result=True)
+        _com_method(doc, "SaveAs", dst, 17)  # tmFormatOpenXML -> .docx
+        _com_method(doc, "Close", 0)
+        doc.release()
+        doc = None
+        if owns:
+            try:
+                _com_method(root, "Quit")
+            except Exception:
+                pass
+        if extra_root is not None:
+            extra_root.release()
+            extra_root = None
+        app.release()
+        app = None
+        root = None
+        return True, ""
+    except _ComError as e:
+        return False, str(e)
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+    finally:
+        if doc is not None:
+            try:
+                _com_method(doc, "Close", 0)
+            except Exception:
+                pass
+            doc.release()
+        if docs is not None:
+            docs.release()
+        if owns and root is not None:
+            try:
+                _com_method(root, "Quit")
+            except Exception:
+                pass
+        if extra_root is not None:
+            extra_root.release()
+        if app is not None:
+            app.release()
+        try:
+            ole32.CoUninitialize()
+        except Exception:
+            pass
+
+
+def _planmaker_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
+    """SoftMaker PlanMaker OLE Automation: .xls -> .xlsx (pmFormatMSXML = 23)."""
+    ole32, _oleaut32 = _com_api()
+    hr_init = ole32.CoInitializeEx(None, _COM_COINIT_APARTMENTTHREADED)
+    if hr_init < 0:
+        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 0xFFFFFFFF)
+    owns = not state.get("existing_pids")
+    app = root = extra_root = wbs = wb = None
+    try:
+        app = _com_create(ole32, "PlanMaker.Application")
+        root, extra_root = _app_root(app)
+        wbs = _com_get(root, "Workbooks")
+        wb = _com_method(wbs, "Open", src, False, want_result=True)
+        _com_method(wb, "SaveAs", dst, 23)  # pmFormatMSXML -> .xlsx
+        _com_method(wb, "Close", 0)
+        wb.release()
+        wb = None
+        if owns:
+            try:
+                _com_method(root, "Quit")
+            except Exception:
+                pass
+        if extra_root is not None:
+            extra_root.release()
+            extra_root = None
+        app.release()
+        app = None
+        root = None
+        return True, ""
+    except _ComError as e:
+        return False, str(e)
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+    finally:
+        if wb is not None:
+            try:
+                _com_method(wb, "Close", 0)
+            except Exception:
+                pass
+            wb.release()
+        if wbs is not None:
+            wbs.release()
+        if owns and root is not None:
+            try:
+                _com_method(root, "Quit")
+            except Exception:
+                pass
+        if extra_root is not None:
+            extra_root.release()
+        if app is not None:
+            app.release()
+        try:
+            ole32.CoUninitialize()
+        except Exception:
+            pass
+
+
+def _textmaker_convert_exec(src: str, dst: str, timeout: int) -> Tuple[bool, str]:
+    return _office_convert_exec(_textmaker_convert_core, src, dst, timeout, "textmaker", "TextMaker")
+
+
+def _planmaker_convert_exec(src: str, dst: str, timeout: int) -> Tuple[bool, str]:
+    return _office_convert_exec(_planmaker_convert_core, src, dst, timeout, "planmaker", "PlanMaker")
+
+
+# --------------------------------------------------------------------------- #
+# fallback thuần Python (WinPE không có Office/TextMaker/PlanMaker):
+#   .doc -> .docx : thư viện doc2docx (pip: msdoc2docx, chỉ dùng stdlib)
+#   .xls -> .xlsx : xlrd + openpyxl (giữ giá trị, định dạng, merge, cột/dòng)
+# --------------------------------------------------------------------------- #
+def _doc2docx_exec(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
+    try:
+        from doc2docx import convert as _doc2docx_convert
+    except Exception as e:
+        return False, "thiếu thư viện doc2docx (%s)" % e
+    try:
+        _doc2docx_convert(src, dst)
+        if not os.path.exists(hp(dst)):
+            return False, "doc2docx không tạo được file đầu ra"
+        return True, ""
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+
+
+_XLS_BORDER_STYLES = {
+    1: "thin", 2: "medium", 3: "dashed", 4: "dotted", 5: "thick",
+    6: "double", 7: "hair", 8: "mediumDashed", 9: "dashDot",
+    10: "mediumDashDot", 11: "dashDotDot", 12: "mediumDashDotDot",
+    13: "slantDashDot",
+}
+_XLS_FILL_PATTERNS = {
+    2: "mediumGray", 3: "darkGray", 4: "lightGray", 5: "darkHorizontal",
+    6: "darkVertical", 7: "darkDown", 8: "darkUp", 9: "darkGrid",
+    10: "darkTrellis", 11: "lightHorizontal", 12: "lightVertical",
+    13: "lightDown", 14: "lightUp", 15: "lightGrid", 16: "lightTrellis",
+    17: "gray125", 18: "gray0625",
+}
+_XLS_H_ALIGN = {
+    1: "left", 2: "center", 3: "right", 4: "fill", 5: "justify",
+    6: "centerContinuous", 7: "distributed",
+}
+_XLS_V_ALIGN = {0: "top", 1: "center", 2: "bottom", 3: "justify", 4: "distributed"}
+
+
+def _xls_color(book, idx):
+    try:
+        rgb = book.colour_map.get(int(idx))
+    except Exception:
+        rgb = None
+    if not isinstance(rgb, tuple) or len(rgb) != 3:
+        return None
+    try:
+        r, g, b = (max(0, min(255, int(v))) for v in rgb)
+    except Exception:
+        return None
+    return "FF%02X%02X%02X" % (r, g, b)
+
+
+def _xls_clean_text(s: str) -> str:
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
+
+
+def _xls_safe_sheet_title(title: str, used: set) -> str:
+    t = re.sub(r"[\[\]\:\*\?\/\\]", "_", title or "Sheet").strip("'") or "Sheet"
+    t = t[:31]
+    base = t
+    i = 1
+    while t.lower() in used:
+        suffix = "_%d" % i
+        t = base[:31 - len(suffix)] + suffix
+        i += 1
+    used.add(t.lower())
+    return t
+
+
+def _decode_text_blob(raw: bytes) -> str:
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            return raw.decode("utf-16")
+        except Exception:
+            pass
+    head = raw[:4096].decode("ascii", "ignore")
+    m = re.search(r"charset\s*=\s*[\"']?([A-Za-z0-9_\-]+)", head, re.I)
+    encs = ["utf-8-sig"]
+    if m:
+        encs.insert(0, m.group(1).lower())
+    encs += ["cp1258", "cp1252", "latin-1"]
+    for enc in encs:
+        try:
+            s = raw.decode(enc)
+            if "\x00" not in s[:200]:
+                return s
+        except Exception:
+            continue
+    return raw.decode("latin-1", "replace")
+
+
+def _text_cell_value(text: str):
+    s = text.strip()
+    if not s:
+        return None
+    if re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)", s):
+        if len(s) > 1 and s[0] == "0" and s[1].isdigit():
+            return s
+        try:
+            return int(s) if re.fullmatch(r"[+-]?\d+", s) else float(s)
+        except Exception:
+            return s
+    return s
+
+
+def _html_tables_to_workbook(raw: bytes, Workbook):
+    from html.parser import HTMLParser
+
+    class TableCollector(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.tables = []
+            self._stack = []
+            self._row = None
+            self._cell = None
+
+        def handle_starttag(self, tag, attrs):
+            tag = tag.lower()
+            if tag == "table":
+                self._stack.append([])
+            elif tag == "tr" and self._stack:
+                self._row = []
+            elif tag in ("td", "th") and self._row is not None:
+                a = dict(attrs)
+                try:
+                    cs = max(1, int(a.get("colspan", "1")))
+                except Exception:
+                    cs = 1
+                try:
+                    rs = max(1, int(a.get("rowspan", "1")))
+                except Exception:
+                    rs = 1
+                self._cell = [[], cs, rs]
+            elif tag == "br" and self._cell is not None:
+                self._cell[0].append("\n")
+
+        def handle_endtag(self, tag):
+            tag = tag.lower()
+            if tag in ("td", "th") and self._cell is not None and self._row is not None:
+                text = re.sub(r"[ \t\r\f\v]+", " ", "".join(self._cell[0])).strip()
+                self._row.append((text, self._cell[1], self._cell[2]))
+                self._cell = None
+            elif tag == "tr" and self._row is not None and self._stack:
+                if self._row:
+                    self._stack[-1].append(self._row)
+                self._row = None
+            elif tag == "table" and self._stack:
+                t = self._stack.pop()
+                if t:
+                    self.tables.append(t)
+
+        def handle_data(self, data):
+            if self._cell is not None:
+                self._cell[0].append(data)
+
+    parser = TableCollector()
+    parser.feed(_decode_text_blob(raw))
+    if not parser.tables:
+        return None
+    wb = Workbook()
+    used = set()
+    first = True
+    for rows in parser.tables:
+        if first:
+            ws = wb.active
+            ws.title = _xls_safe_sheet_title("Sheet1", used)
+            first = False
+        else:
+            ws = wb.create_sheet(title=_xls_safe_sheet_title("Sheet%d" % (len(used) + 1), used))
+        grid = {}
+        merges = []
+        for rr, row in enumerate(rows):
+            cc = 0
+            for text, cs, rs in row:
+                while (rr, cc) in grid:
+                    cc += 1
+                for dr in range(rs):
+                    for dc in range(cs):
+                        grid[(rr + dr, cc + dc)] = (text if (dr == 0 and dc == 0) else None)
+                if cs > 1 or rs > 1:
+                    merges.append((rr, rr + rs, cc, cc + cs))
+                cc += cs
+        for (rr, cc), text in grid.items():
+            if text:
+                ws.cell(row=rr + 1, column=cc + 1, value=_text_cell_value(text))
+        for r0, r1, c0, c1 in merges:
+            try:
+                ws.merge_cells(start_row=r0 + 1, end_row=r1, start_column=c0 + 1, end_column=c1)
+            except Exception:
+                pass
+    return wb
+
+
+def _ss_attr(el, name: str):
+    for k, v in el.attrib.items():
+        if k.rsplit("}", 1)[-1] == name:
+            return v
+    return None
+
+
+def _xml_color(val):
+    if not val:
+        return None
+    v = val.strip().lstrip("#")
+    if re.fullmatch(r"[0-9A-Fa-f]{6}", v):
+        return "FF" + v.upper()
+    return None
+
+
+def _spreadsheetml_to_workbook(raw: bytes, Workbook):
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    text = _decode_text_blob(raw)
+    if "urn:schemas-microsoft-com:office:spreadsheet" not in text:
+        return None
+    try:
+        root = ET.fromstring(raw)
+    except Exception:
+        try:
+            root = ET.fromstring(text)
+        except Exception:
+            return None
+    wb = Workbook()
+    used = set()
+
+    def child(el, name):
+        for c in list(el):
+            if c.tag.rsplit("}", 1)[-1] == name:
+                return c
+        return None
+
+    def children(el, name):
+        return [c for c in list(el) if c.tag.rsplit("}", 1)[-1] == name]
+
+    styles = {}
+    styles_el = next((c for c in root.iter() if c.tag.rsplit("}", 1)[-1] == "Styles"), None)
+    if styles_el is not None:
+        for st in children(styles_el, "Style"):
+            sid = _ss_attr(st, "ID")
+            if not sid:
+                continue
+            kwargs = {}
+            nf = child(st, "NumberFormat")
+            if nf is not None:
+                kwargs["number_format"] = _ss_attr(nf, "Format")
+            fo = child(st, "Font")
+            if fo is not None:
+                kwargs["font"] = Font(
+                    name=_ss_attr(fo, "FontName"),
+                    size=float(_ss_attr(fo, "Size")) if _ss_attr(fo, "Size") else None,
+                    bold=(_ss_attr(fo, "Bold") in ("1", "true", "True")),
+                    italic=(_ss_attr(fo, "Italic") in ("1", "true", "True")),
+                    underline=("single" if _ss_attr(fo, "Underline") in ("1", "true", "True", "Single") else None),
+                    color=_xml_color(_ss_attr(fo, "Color")),
+                )
+            it = child(st, "Interior")
+            if it is not None:
+                pat = (_ss_attr(it, "Pattern") or "").lower()
+                col = _xml_color(_ss_attr(it, "Color"))
+                if pat == "solid" and col:
+                    kwargs["fill"] = PatternFill(fill_type="solid", start_color=col, end_color=col)
+            al = child(st, "Alignment")
+            if al is not None:
+                hmap = {"left": "left", "center": "center", "right": "right",
+                        "justify": "justify", "fill": "fill", "distributed": "distributed"}
+                vmap = {"top": "top", "center": "center", "bottom": "bottom",
+                        "justify": "justify", "distributed": "distributed"}
+                kwargs["alignment"] = Alignment(
+                    horizontal=hmap.get((_ss_attr(al, "Horizontal") or "").lower()),
+                    vertical=vmap.get((_ss_attr(al, "Vertical") or "").lower()),
+                    wrap_text=(_ss_attr(al, "WrapText") in ("1", "true", "True")),
+                )
+            borders_el = child(st, "Borders")
+            if borders_el is not None:
+                sides = {}
+                for b in children(borders_el, "Border"):
+                    pos = (_ss_attr(b, "Position") or "").lower()
+                    if pos in ("left", "right", "top", "bottom", "diagonal"):
+                        col = _xml_color(_ss_attr(b, "Color")) or "FF000000"
+                        sides[pos] = Side(style="thin", color=col)
+                if sides:
+                    kwargs["border"] = Border(**sides)
+            styles[sid] = kwargs
+
+    sheets = children(root, "Worksheet")
+    if not sheets:
+        sheets = [c for c in root.iter() if c.tag.rsplit("}", 1)[-1] == "Worksheet"]
+    first = True
+    for ws_el in sheets:
+        name = _ss_attr(ws_el, "Name") or "Sheet"
+        if first:
+            ws = wb.active
+            ws.title = _xls_safe_sheet_title(name, used)
+            first = False
+        else:
+            ws = wb.create_sheet(title=_xls_safe_sheet_title(name, used))
+        table = next((c for c in ws_el.iter() if c.tag.rsplit("}", 1)[-1] == "Table"), None)
+        if table is None:
+            continue
+        for col_el in children(table, "Column"):
+            idx = int(_ss_attr(col_el, "Index") or 1)
+            width = _ss_attr(col_el, "Width")
+            if width:
+                try:
+                    ws.column_dimensions[get_column_letter(idx)].width = float(width)
+                except Exception:
+                    pass
+        row_no = 1
+        for row_el in children(table, "Row"):
+            ridx = _ss_attr(row_el, "Index")
+            if ridx:
+                try:
+                    row_no = int(ridx)
+                except Exception:
+                    pass
+            col_no = 1
+            for cell_el in children(row_el, "Cell"):
+                cidx = _ss_attr(cell_el, "Index")
+                if cidx:
+                    try:
+                        col_no = int(cidx)
+                    except Exception:
+                        pass
+                data_el = child(cell_el, "Data")
+                value = None
+                if data_el is not None and data_el.text is not None:
+                    t = (_ss_attr(data_el, "Type") or "String").lower()
+                    raw_val = data_el.text
+                    if t == "number":
+                        try:
+                            value = float(raw_val) if "." in raw_val else int(raw_val)
+                        except Exception:
+                            value = raw_val
+                    elif t == "boolean":
+                        value = raw_val.strip().lower() in ("1", "true")
+                    elif t == "datetime":
+                        try:
+                            value = __import__("datetime").datetime.fromisoformat(raw_val.replace("Z", "+00:00"))
+                        except Exception:
+                            value = raw_val
+                    else:
+                        value = raw_val
+                c = ws.cell(row=row_no, column=col_no)
+                if value is not None:
+                    c.value = value
+                style_id = _ss_attr(cell_el, "StyleID")
+                if style_id and style_id in styles:
+                    for k, v in styles[style_id].items():
+                        if k == "number_format":
+                            c.number_format = v
+                        else:
+                            setattr(c, k, v)
+                ma = _ss_attr(cell_el, "MergeAcross")
+                md = _ss_attr(cell_el, "MergeDown")
+                if ma or md:
+                    try:
+                        ws.merge_cells(start_row=row_no, end_row=row_no + int(md or 0),
+                                       start_column=col_no, end_column=col_no + int(ma or 0))
+                    except Exception:
+                        pass
+                col_no += 1
+            row_el_h = _ss_attr(row_el, "Height")
+            if row_el_h:
+                try:
+                    ws.row_dimensions[row_no].height = float(row_el_h)
+                except Exception:
+                    pass
+            row_el_hide = _ss_attr(row_el, "Hidden")
+            if row_el_hide in ("1", "true", "True"):
+                try:
+                    ws.row_dimensions[row_no].hidden = True
+                except Exception:
+                    pass
+            row_no += 1
+    return wb
+
+
+def _delimited_to_workbook(raw: bytes, Workbook):
+    import csv
+    text = _decode_text_blob(raw)
+    if not text.strip() or "\x00" in text[:200]:
+        return None
+    lines = text.splitlines()
+    sample = "\n".join(lines[:30])
+    delim = "\t" if "\t" in sample else (";" if sample.count(";") > sample.count(",") else ",")
+    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    if not rows:
+        return None
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    for r, row in enumerate(rows):
+        for c, val in enumerate(row):
+            v = _text_cell_value(val)
+            if v is not None:
+                ws.cell(row=r + 1, column=c + 1, value=v)
+    return wb
+
+
+def _text_table_to_workbook(raw: bytes, Workbook):
+    head = raw[:4096]
+    stripped = raw.lstrip(b"\xef\xbb\xbf\xff\xfe \t\r\n")
+    if stripped[:1] == b"<" or b"<table" in head.lower() or b"<html" in head.lower():
+        txt = _decode_text_blob(raw)
+        if "urn:schemas-microsoft-com:office:spreadsheet" in txt:
+            wb = _spreadsheetml_to_workbook(raw, Workbook)
+            if wb is not None:
+                return wb
+        wb = _html_tables_to_workbook(raw, Workbook)
+        if wb is not None:
+            return wb
+    if stripped[:5] == b"<?xml":
+        wb = _spreadsheetml_to_workbook(raw, Workbook)
+        if wb is not None:
+            return wb
+    return _delimited_to_workbook(raw, Workbook)
+
+
+def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
+    try:
+        import xlrd
+    except Exception as e:
+        return False, "thiếu thư viện xlrd (%s)" % e
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+        from openpyxl.comments import Comment
+    except Exception as e:
+        return False, "thiếu thư viện openpyxl (%s)" % e
+    try:
+        with open(hp(src), "rb") as f:
+            raw = f.read()
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+    try:
+        book = xlrd.open_workbook(file_contents=raw, formatting_info=True)
+    except Exception as e_xls:
+        # .xls thực chất là HTML/SpreadsheetML/CSV/TSV đổi đuôi
+        try:
+            wb_txt = _text_table_to_workbook(raw, Workbook)
+        except Exception as e_txt:
+            return False, "%s: %s; fallback text: %s" % (type(e_xls).__name__, e_xls, e_txt)
+        if wb_txt is None:
+            return False, "%s: %s" % (type(e_xls).__name__, e_xls)
+        try:
+            out = io.BytesIO()
+            wb_txt.save(out)
+            with open(hp(dst), "wb") as f:
+                f.write(out.getvalue())
+            return True, ""
+        except Exception as e:
+            return False, "lưu xlsx lỗi: %s" % e
+    try:
+        nsheets = book.nsheets
+        if nsheets <= 0:
+            return False, "workbook không có sheet nào"
+        wb = Workbook()
+        used_titles = set()
+        style_cache = {}
+
+        def side(style_idx, colour_idx):
+            st = _XLS_BORDER_STYLES.get(int(style_idx or 0))
+            if not st:
+                return Side()
+            return Side(style=st, color=_xls_color(book, colour_idx) or "FF000000")
+
+        def style_for(xf_idx):
+            if xf_idx in style_cache:
+                return style_cache[xf_idx]
+            xf = book.xf_list[xf_idx]
+            f = book.font_list[xf.font_index]
+            underline = None
+            ut = int(getattr(f, "underline_type", 0) or 0)
+            if ut == 1:
+                underline = "single"
+            elif ut == 2:
+                underline = "double"
+            elif ut == 0x21:
+                underline = "singleAccounting"
+            elif ut == 0x22:
+                underline = "doubleAccounting"
+            esc = int(getattr(f, "escapement", 0) or 0)
+            font = Font(
+                name=f.name or None,
+                size=(float(f.height) / 20.0) if f.height else None,
+                bold=bool(getattr(f, "bold", False) or getattr(f, "weight", 0) >= 700),
+                italic=bool(f.italic),
+                underline=underline,
+                strike=bool(getattr(f, "struck_out", 0)),
+                color=_xls_color(book, f.colour_index),
+                vertAlign=("superscript" if esc == 1 else "subscript" if esc == 2 else None),
+            )
+            bg = xf.background
+            pat = int(getattr(bg, "fill_pattern", 0) or 0)
+            fg = _xls_color(book, getattr(bg, "pattern_colour_index", None))
+            bkg = _xls_color(book, getattr(bg, "background_colour_index", None))
+            if pat == 0:
+                fill = PatternFill()
+            elif pat == 1:
+                fill = PatternFill(fill_type="solid",
+                                   start_color=fg or "FF000000",
+                                   end_color=fg or "FF000000")
+            else:
+                fill = PatternFill(fill_type=_XLS_FILL_PATTERNS.get(pat, "gray125"),
+                                   start_color=fg or "FF000000",
+                                   end_color=bkg or "FFFFFFFF")
+            bd = xf.border
+            border = Border(
+                left=side(bd.left_line_style, bd.left_colour_index),
+                right=side(bd.right_line_style, bd.right_colour_index),
+                top=side(bd.top_line_style, bd.top_colour_index),
+                bottom=side(bd.bottom_line_style, bd.bottom_colour_index),
+                diagonal=side(getattr(bd, "diag_line_style", 0),
+                              getattr(bd, "diag_colour_index", 0)),
+            )
+            al = xf.alignment
+            rot = int(getattr(al, "rotation", 0) or 0)
+            if 0 < rot <= 90:
+                trot = rot
+            elif 90 < rot < 180:
+                trot = rot - 180
+            else:
+                trot = 0
+            alignment = Alignment(
+                horizontal=_XLS_H_ALIGN.get(int(al.hor_align or 0)),
+                vertical=_XLS_V_ALIGN.get(int(al.vert_align or 0)),
+                wrap_text=bool(getattr(al, "text_wrapped", 0)),
+                shrink_to_fit=bool(getattr(al, "shrink_to_fit", 0)),
+                indent=int(getattr(al, "indent_level", 0) or 0),
+                text_rotation=trot,
+            )
+            numfmt = None
+            try:
+                finfo = book.format_map.get(xf.format_key)
+                if finfo and finfo.format_str and finfo.format_str.strip().lower() != "general":
+                    numfmt = finfo.format_str
+            except Exception:
+                pass
+            style_cache[xf_idx] = (font, fill, border, alignment, numfmt)
+            return style_cache[xf_idx]
+
+        def has_box(xf_idx):
+            xf = book.xf_list[xf_idx]
+            if int(getattr(xf.background, "fill_pattern", 0) or 0):
+                return True
+            bd = xf.border
+            return any(int(getattr(bd, a, 0) or 0) for a in (
+                "top_line_style", "bottom_line_style", "left_line_style",
+                "right_line_style", "diag_line_style"))
+
+        def apply_style(c, xf_idx):
+            font, fill, border, alignment, numfmt = style_for(xf_idx)
+            c.font = font
+            c.fill = fill
+            c.border = border
+            c.alignment = alignment
+            if numfmt:
+                c.number_format = numfmt
+
+        active_index = 0
+        for si in range(nsheets):
+            sh = book.sheet_by_index(si)
+            title = _xls_safe_sheet_title(sh.name, used_titles)
+            if si == 0:
+                ws = wb.active
+                ws.title = title
+            else:
+                ws = wb.create_sheet(title=title)
+            vis = int(getattr(sh, "visibility", 0) or 0)
+            if vis == 1:
+                ws.sheet_state = "hidden"
+            elif vis == 2:
+                ws.sheet_state = "veryHidden"
+            if getattr(sh, "sheet_selected", False):
+                active_index = si
+            for rx in range(sh.nrows):
+                for cx in range(sh.ncols):
+                    src_cell = sh.cell(rx, cx)
+                    ctype = src_cell.ctype
+                    if ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+                        if has_box(src_cell.xf_index):
+                            apply_style(ws.cell(row=rx + 1, column=cx + 1),
+                                        src_cell.xf_index)
+                        continue
+                    value = src_cell.value
+                    if ctype == xlrd.XL_CELL_DATE:
+                        try:
+                            value = xlrd.xldate_as_datetime(value, book.datemode)
+                        except Exception:
+                            pass
+                    elif ctype == xlrd.XL_CELL_BOOLEAN:
+                        value = bool(value)
+                    elif ctype == xlrd.XL_CELL_ERROR:
+                        value = xlrd.error_text_from_code.get(value, "#VALUE!")
+                    elif ctype == xlrd.XL_CELL_TEXT:
+                        value = _xls_clean_text(str(value))
+                    c = ws.cell(row=rx + 1, column=cx + 1, value=value)
+                    apply_style(c, src_cell.xf_index)
+            for rng_ in (getattr(sh, "merged_cells", None) or []):
+                try:
+                    rlo, rhi, clo, chi = rng_
+                    if rhi > rlo and chi > clo:
+                        ws.merge_cells(start_row=rlo + 1, end_row=rhi,
+                                       start_column=clo + 1, end_column=chi)
+                except Exception:
+                    pass
+            for colx, ci in (getattr(sh, "colinfo_map", None) or {}).items():
+                try:
+                    dim = ws.column_dimensions[get_column_letter(int(colx) + 1)]
+                    width = getattr(ci, "width", 0) or 0
+                    if width:
+                        dim.width = round(float(width) / 256.0, 2)
+                    if getattr(ci, "hidden", 0):
+                        dim.hidden = True
+                except Exception:
+                    pass
+            for rowx, ri in (getattr(sh, "rowinfo_map", None) or {}).items():
+                try:
+                    dim = ws.row_dimensions[int(rowx) + 1]
+                    height = getattr(ri, "height", 0) or 0
+                    if height:
+                        dim.height = round(float(height) / 20.0, 2)
+                    if getattr(ri, "hidden", 0):
+                        dim.hidden = True
+                except Exception:
+                    pass
+            if getattr(sh, "panes_are_frozen", False):
+                try:
+                    hp_ = int(getattr(sh, "horz_split_pos", 0) or 0)
+                    vp_ = int(getattr(sh, "vert_split_pos", 0) or 0)
+                    if hp_ or vp_:
+                        ws.freeze_panes = ws.cell(row=vp_ + 1, column=hp_ + 1).coordinate
+                except Exception:
+                    pass
+            for key, hl in (getattr(sh, "hyperlink_map", None) or {}).items():
+                try:
+                    rx, cx = key
+                    url = getattr(hl, "url_or_path", None)
+                    if url:
+                        ws.cell(row=rx + 1, column=cx + 1).hyperlink = url
+                except Exception:
+                    pass
+            for key, note in (getattr(sh, "cell_note_map", None) or {}).items():
+                try:
+                    rx, cx = key
+                    text = getattr(note, "text", None)
+                    if text:
+                        ws.cell(row=rx + 1, column=cx + 1).comment = Comment(
+                            _xls_clean_text(str(text)),
+                            str(getattr(note, "author", "") or ""),
+                        )
+                except Exception:
+                    pass
+        if 0 <= active_index < nsheets:
+            wb.active = active_index
+        out = io.BytesIO()
+        wb.save(out)
+        with open(hp(dst), "wb") as f:
+            f.write(out.getvalue())
+        return True, ""
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+    finally:
+        try:
+            book.release_resources()
+        except Exception:
+            pass
+
+
+def _xls_pure_exec(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
+    return _xls_to_xlsx_pure(src, dst)
+
+
+def _word_convert_dispatch(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str, str]:
+    errors: List[str] = []
+    if _progid_available("Word.Application"):
+        ok, err = _office_convert_staged(src, dst, timeout, _word_convert_exec, ".docx")
+        if ok:
+            return True, "", "Word"
+        errors.append("Word: " + err)
+    if _progid_available("TextMaker.Application"):
+        ok, err = _office_convert_staged(src, dst, timeout, _textmaker_convert_exec, ".docx")
+        if ok:
+            return True, "", "TextMaker"
+        errors.append("TextMaker: " + err)
+    ok, err = _office_convert_staged(src, dst, timeout, _doc2docx_exec, ".docx")
+    if ok:
+        return True, "", "doc2docx"
+    errors.append("doc2docx: " + err)
+    return False, " | ".join(errors) or "không có bộ chuyển đổi .doc", ""
+
+
+def _excel_convert_dispatch(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str, str]:
+    errors: List[str] = []
+    if _progid_available("Excel.Application"):
+        ok, err = _office_convert_staged(src, dst, timeout, _excel_convert_exec, ".xlsx")
+        if ok:
+            return True, "", "Excel"
+        errors.append("Excel: " + err)
+    if _progid_available("PlanMaker.Application"):
+        ok, err = _office_convert_staged(src, dst, timeout, _planmaker_convert_exec, ".xlsx")
+        if ok:
+            return True, "", "PlanMaker"
+        errors.append("PlanMaker: " + err)
+    ok, err = _office_convert_staged(src, dst, timeout, _xls_pure_exec, ".xlsx")
+    if ok:
+        return True, "", "xlrd+openpyxl"
+    errors.append("xlrd+openpyxl: " + err)
+    return False, " | ".join(errors) or "không có bộ chuyển đổi .xls", ""
+
+
+def word_convert(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
+    ok, err, _engine = _word_convert_dispatch(src, dst, timeout)
+    return ok, err
 
 
 def excel_convert(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
-    if os.name != "nt":
-        return False, "Excel COM chỉ có trên Windows"
-    return _office_convert_staged(src, dst, timeout, _excel_convert_exec, ".xlsx")
+    ok, err, _engine = _excel_convert_dispatch(src, dst, timeout)
+    return ok, err
 
 
 # --------------------------------------------------------------------------- #
@@ -2132,7 +3006,10 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
             fd, tmp_dst = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=d)
             os.close(fd)
             os.unlink(tmp_dst)
-            ok, err = (excel_convert if is_excel else word_convert)(path, tmp_dst)
+            if is_excel:
+                ok, err, engine = _excel_convert_dispatch(path, tmp_dst)
+            else:
+                ok, err, engine = _word_convert_dispatch(path, tmp_dst)
             if not ok:
                 try:
                     os.unlink(tmp_dst)
@@ -2162,7 +3039,7 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
                 ensure_writable(path)
                 os.remove(hp(path))
             stats.converted += 1
-            app_label = "Excel" if is_excel else "Word"
+            app_label = engine or ("Excel" if is_excel else "Word")
             log(f"{rel}: {f.ext} -> {os.path.basename(target)} ({app_label}, macro disabled)", "ok")
             okv, probs = validate_package(target)
             if not okv:
