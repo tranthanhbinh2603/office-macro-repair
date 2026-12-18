@@ -50,6 +50,8 @@ luôn convert `.doc`/`.xls` nhị phân qua Word/Excel/TextMaker/PlanMaker nếu
 
 File đã sạch (`.docx`, `.xlsm`, `.docm` lành…) chỉ được đếm vào `sạch N` ở dòng tổng kết, **không in từng dòng** để log gọn khi quét thư mục lớn.
 
+**Tự chạy song song** (không cần thêm tuỳ chọn): từ 8 file trở lên khi CPU có từ 2 nhân, tool dùng tối đa 4 tiến trình con (`multiprocessing`, Windows spawn) để xử lý nhiều file cùng lúc; ít file hơn chạy tuần tự cho nhanh. `convert` COM (Word/Excel/TextMaker/PlanMaker) được tuần tự hóa bằng named mutex nên không giẫm nhau; nếu môi trường không spawn được tiến trình con thì tự quay về chạy tuần tự.
+
 ## Dùng
 
 **CLI** (chỉ chạy bằng dòng lệnh):
@@ -151,7 +153,7 @@ python -m pip install -U nuitka zstandard olefile xlrd openpyxl msdoc2docx
 python -m nuitka --standalone --onefile --zig `
   --windows-console-mode=force --windows-icon-from-ico=assets/app.ico `
   --windows-company-name=BINH --windows-product-name="Office Macro Repair" `
-  --windows-file-version=1.5.3.0 --windows-product-version=1.5.3.0 `
+  --windows-file-version=1.5.4.0 --windows-product-version=1.5.4.0 `
   --windows-file-description="Office Macro Repair - Word/Excel macro cleaner" `
   --include-package=olefile --include-package=doc2docx `
   --include-package=xlrd --include-package=openpyxl --include-package=et_xmlfile `

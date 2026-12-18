@@ -41,13 +41,18 @@ CLI:
   - Không truyền PATH: quét toàn bộ ổ đĩa cố định/removable (đệ quy), không backup.
   - Có --quarantine DIR: backup bản gốc vào DIR trước khi sửa.
   - Luôn quét đệ quy, luôn convert .doc nhị phân qua Word, luôn in log.
+  - Chạy song song đa tiến trình mặc định khi có nhiều file (tối đa 4 tiến trình;
+    convert COM tự tuần tự hóa), ít file thì chạy tuần tự cho gọn.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import ctypes
+import hashlib
 import io
+import multiprocessing
 import os
 import re
 import shutil
@@ -72,7 +77,7 @@ except Exception:
 # định danh ứng dụng (CI đọc 2 hằng số này để build + đặt tag release)
 # --------------------------------------------------------------------------- #
 APP_NAME = "Office Macro Repair"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.4"
 
 # --------------------------------------------------------------------------- #
 # hằng số định dạng
@@ -1518,6 +1523,8 @@ _COM_CLSCTX_LOCAL_SERVER = 4
 _COM_COINIT_APARTMENTTHREADED = 2
 _COM_RETRY_HRS = (0x80010001, 0x8001010A, 0x8001010B)  # rejected / retry later
 _COM_API = None
+_COM_API_LOCK = threading.Lock()
+_COM_CONVERT_LOCK = threading.Lock()
 
 
 class _ComError(Exception):
@@ -1594,24 +1601,26 @@ class _ComPtr:
 def _com_api():
     global _COM_API
     if _COM_API is None:
-        ole32 = ctypes.windll.ole32
-        oleaut32 = ctypes.windll.oleaut32
-        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        ole32.CoInitializeEx.restype = ctypes.c_int32
-        ole32.CoUninitialize.argtypes = []
-        ole32.CoUninitialize.restype = None
-        ole32.CLSIDFromProgID.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
-        ole32.CLSIDFromProgID.restype = ctypes.c_int32
-        ole32.CoCreateInstance.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
-            ctypes.c_void_p, ctypes.c_void_p,
-        ]
-        ole32.CoCreateInstance.restype = ctypes.c_int32
-        oleaut32.SysAllocString.argtypes = [ctypes.c_wchar_p]
-        oleaut32.SysAllocString.restype = ctypes.c_void_p
-        oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
-        oleaut32.SysFreeString.restype = None
-        _COM_API = (ole32, oleaut32)
+        with _COM_API_LOCK:
+            if _COM_API is None:
+                ole32 = ctypes.windll.ole32
+                oleaut32 = ctypes.windll.oleaut32
+                ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+                ole32.CoInitializeEx.restype = ctypes.c_int32
+                ole32.CoUninitialize.argtypes = []
+                ole32.CoUninitialize.restype = None
+                ole32.CLSIDFromProgID.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
+                ole32.CLSIDFromProgID.restype = ctypes.c_int32
+                ole32.CoCreateInstance.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+                    ctypes.c_void_p, ctypes.c_void_p,
+                ]
+                ole32.CoCreateInstance.restype = ctypes.c_int32
+                oleaut32.SysAllocString.argtypes = [ctypes.c_wchar_p]
+                oleaut32.SysAllocString.restype = ctypes.c_void_p
+                oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+                oleaut32.SysFreeString.restype = None
+                _COM_API = (ole32, oleaut32)
     return _COM_API
 
 
@@ -1935,8 +1944,8 @@ def _excel_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
             pass
 
 
-def _office_convert_exec(core, src: str, dst: str, timeout: int,
-                         exe_name: str, label: str) -> Tuple[bool, str]:
+def _office_convert_exec_locked(core, src: str, dst: str, timeout: int,
+                                exe_name: str, label: str) -> Tuple[bool, str]:
     result = {}
     before = _process_pids(exe_name)
     state = {"existing_pids": set(before)}
@@ -1961,6 +1970,57 @@ def _office_convert_exec(core, src: str, dst: str, timeout: int,
         th.join(2.0)
         return False, "%s quá thời gian chờ (%d giây)" % (label, timeout)
     return bool(result.get("ok")), result.get("err", "lỗi không rõ")
+
+
+class _ComConvertGate:
+    """Tuần tự hóa convert COM cả trong tiến trình lẫn giữa các tiến trình."""
+
+    _MUTEX_NAME = "Local\\OfficeMacroRepair_COM_Convert"
+
+    def __enter__(self):
+        _COM_CONVERT_LOCK.acquire()
+        self._h = None
+        if os.name == "nt":
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+                k32.CreateMutexW.restype = ctypes.c_void_p
+                k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+                k32.WaitForSingleObject.restype = ctypes.c_uint32
+                k32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+                k32.ReleaseMutex.restype = ctypes.c_int
+                k32.CloseHandle.argtypes = [ctypes.c_void_p]
+                k32.CloseHandle.restype = ctypes.c_int
+                h = k32.CreateMutexW(None, False, self._MUTEX_NAME)
+                if h:
+                    rc = k32.WaitForSingleObject(h, 0xFFFFFFFF)
+                    if rc in (0, 0x80):  # WAIT_OBJECT_0 / WAIT_ABANDONED
+                        self._h = h
+                    else:
+                        k32.CloseHandle(h)
+            except Exception:
+                pass
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._h:
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.ReleaseMutex(self._h)
+                k32.CloseHandle(self._h)
+            except Exception:
+                pass
+            self._h = None
+        _COM_CONVERT_LOCK.release()
+        return False
+
+
+def _office_convert_exec(core, src: str, dst: str, timeout: int,
+                         exe_name: str, label: str) -> Tuple[bool, str]:
+    # COM (Word/Excel/TextMaker/PlanMaker) dùng chung server/process theo user:
+    # tuần tự hóa để theo dõi/kết thúc đúng tiến trình và không đụng tài liệu của nhau.
+    with _ComConvertGate():
+        return _office_convert_exec_locked(core, src, dst, timeout, exe_name, label)
 
 
 def _word_convert_exec(src: str, dst: str, timeout: int) -> Tuple[bool, str]:
@@ -2907,10 +2967,60 @@ class Stats:
     clean: int = 0
     failed: int = 0
     skipped: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def add(self, name: str, n: int = 1) -> None:
+        with self._lock:
+            setattr(self, name, getattr(self, name) + n)
 
     def line(self) -> str:
-        return (f"quét {self.scanned} | sửa {self.repaired} | đổi tên {self.renamed} | "
-                f"convert {self.converted} | sạch {self.clean} | lỗi {self.failed} | bỏ qua {self.skipped}")
+        with self._lock:
+            return (f"quét {self.scanned} | sửa {self.repaired} | đổi tên {self.renamed} | "
+                    f"convert {self.converted} | sạch {self.clean} | lỗi {self.failed} | bỏ qua {self.skipped}")
+
+
+_TARGET_LOCK = threading.Lock()
+_RESERVED_TARGETS: set = set()
+_QUARANTINE_LOCK = threading.Lock()
+
+
+def _reserve_target(path: str, out_ext: str, lock_dir: Optional[str] = None) -> str:
+    """Chọn tên đích không trùng file đang có / worker khác đang ghi.
+
+    lock_dir: thư mục khóa tạm dùng chung giữa các tiến trình (tạo file marker
+    bằng O_CREAT|O_EXCL); nếu None chỉ khóa trong nội bộ tiến trình.
+    """
+    base = os.path.splitext(path)[0]
+    want = base + out_ext
+    if os.path.normcase(want) == os.path.normcase(path):
+        return want
+    with _TARGET_LOCK:
+        for i in range(1000):
+            target = want if i == 0 else f"{base} ({i}){out_ext}"
+            if os.path.exists(hp(target)):
+                continue
+            key = os.path.normcase(target)
+            if lock_dir:
+                digest = hashlib.sha1(key.encode("utf-8", "surrogatepass")).hexdigest()
+                marker = os.path.join(lock_dir, digest + ".lk")
+                try:
+                    fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    continue
+                os.close(fd)
+                # Có thể file đích vừa xuất hiện trước khi marker được tạo
+                if os.path.exists(hp(target)):
+                    try:
+                        os.unlink(marker)
+                    except OSError:
+                        pass
+                    continue
+                return target
+            if key in _RESERVED_TARGETS:
+                continue
+            _RESERVED_TARGETS.add(key)
+            return target
+    raise RuntimeError(f"không tìm được tên trống cho {path}")
 
 
 def _write_atomic(target: str, data: bytes) -> None:
@@ -2941,35 +3051,37 @@ def _apply_mtime(src: str, dst: str) -> None:
 
 def quarantine_copy(src: str, root: str, qdir: str) -> None:
     rel = os.path.relpath(src, root)
-    dst = os.path.join(qdir, rel)
-    os.makedirs(os.path.dirname(hp(dst)) or ".", exist_ok=True)
-    if os.path.exists(hp(dst)):
-        dst = unique_path(dst)
-    shutil.copy2(hp(src), hp(dst))
+    with _QUARANTINE_LOCK:
+        dst = os.path.join(qdir, rel)
+        os.makedirs(os.path.dirname(hp(dst)) or ".", exist_ok=True)
+        if os.path.exists(hp(dst)):
+            dst = unique_path(dst)
+        shutil.copy2(hp(src), hp(dst))
 
 
 def process_file(path: str, root: str, *, backup: bool, qdir: str,
-                 log: Log, stats: Stats, dry_run: bool) -> None:
-    stats.scanned += 1
+                 log: Log, stats: Stats, dry_run: bool,
+                 lock_dir: Optional[str] = None) -> None:
+    stats.add("scanned")
     f = inspect(path)
     rel = os.path.relpath(path, root)
 
     if f.kind == "broken":
-        stats.failed += 1
-        log(f"{rel}: BỎ QUA — {', '.join(f.reasons)}", "err")
+        stats.add("failed")
+        log(f"{rel}: BỎ QUA - {', '.join(f.reasons)}", "err")
         return
     if f.kind == "stub":
-        stats.skipped += 1
-        log(f"{rel}: FILE RỖNG, không sửa — {', '.join(f.reasons)}", "warn")
+        stats.add("skipped")
+        log(f"{rel}: FILE RỖNG, không sửa - {', '.join(f.reasons)}", "warn")
         return
     if f.kind == "encrypted":
-        stats.skipped += 1
+        stats.add("skipped")
         log(f"{rel}: file mã hoá bằng mật khẩu, không xử lý được (mở bằng Word/Excel rồi Save As)", "skip")
         return
 
     if f.kind == "clean":
         # file sạch (docx/xlsx/xlsm/docm lành): chỉ đếm vào dòng tổng kết, không in từng file
-        stats.clean += 1
+        stats.add("clean")
         return
 
     keep_macros = bool(f.m0yv and f.legit_vba)
@@ -2977,13 +3089,11 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
         out_ext = ".docm" if f.family == "word" else ".xlsm"
     else:
         out_ext = WORD_EXT_OUT if f.family == "word" else EXCEL_EXT_OUT
-    base = os.path.splitext(path)[0]
-    target = base + out_ext
-    if os.path.normcase(target) != os.path.normcase(path) and os.path.exists(hp(target)):
-        target = unique_path(target)
+    target = _reserve_target(path, out_ext, lock_dir)
 
     if dry_run:
         log(f"{rel}: [dry-run] sẽ xử lý ({f.kind}) -> {os.path.basename(target)}")
+        _release_target_lock(target, lock_dir)
         return
 
     try:
@@ -3006,8 +3116,9 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
                     os.unlink(tmp_dst)
                 except OSError:
                     pass
-                stats.failed += 1
-                log(f"{rel}: convert {f.ext} thất bại — {err}", "err")
+                stats.add("failed")
+                log(f"{rel}: convert {f.ext} thất bại - {err}", "err")
+                _release_target_lock(target, lock_dir)
                 return
             # COM có thể để lại macro nếu nguồn là OOXML đổi đuôi -> hậu kiểm gỡ sót
             try:
@@ -3029,13 +3140,14 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
             if os.path.normcase(target) != os.path.normcase(path):
                 ensure_writable(path)
                 os.remove(hp(path))
-            stats.converted += 1
+            stats.add("converted")
             app_label = engine or ("Excel" if is_excel else "Word")
             log(f"{rel}: {f.ext} -> {os.path.basename(target)} ({app_label}, macro disabled)", "ok")
             okv, probs = validate_package(target)
             if not okv:
-                stats.failed += 1
+                stats.add("failed")
                 log(f"    kiểm tra sau convert: {', '.join(probs)}", "warn")
+            _release_target_lock(target, lock_dir)
             return
 
         # package OOXML
@@ -3093,32 +3205,33 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
 
         detail = f"{'; '.join(st.dropped[:4])}{'...' if len(st.dropped) > 4 else ''}"
         if keep_macros:
-            stats.repaired += 1
+            stats.add("repaired")
             where = "tại chỗ" if os.path.normcase(target) == os.path.normcase(path) else "-> " + os.path.basename(target)
             log(f"{rel}: sửa m0yv, GIỮ VBA/macro thật {where}"
                 f"{f' ({detail})' if detail else ''}", "ok")
         elif f.family == "excel":
-            stats.renamed += 1
+            stats.add("renamed")
             why = ("bỏ toàn bộ macro m0yv"
                    if (f.m0yv or f.payload_parts or f.customui_parts)
                    else "chuẩn hoá OOXML")
             log(f"{rel}: {f.ext} -> {os.path.basename(target)} ({why})"
                 f"{f' ({detail})' if detail else ''}", "ok")
         elif f.ext != WORD_EXT_OUT:
-            stats.renamed += 1
+            stats.add("renamed")
             log(f"{rel}: {f.ext} -> {os.path.basename(target)}"
                 f"{f' ({detail})' if detail else ''}", "ok")
         else:
-            stats.repaired += 1
+            stats.add("repaired")
             log(f"{rel}: sửa docm-đổi-đuôi tại chỗ ({detail})", "ok")
         for w in st.warnings:
             log(f"    {w}", "warn")
     except PermissionError as e:
-        stats.failed += 1
+        stats.add("failed")
         log(f"{rel}: KHÔNG GHI ĐƯỢC (file đang mở trong Word?) — {e}", "err")
     except Exception as e:
-        stats.failed += 1
+        stats.add("failed")
         log(f"{rel}: LỖI — {e}", "err")
+    _release_target_lock(target, lock_dir)
 
 
 # --------------------------------------------------------------------------- #
@@ -3183,15 +3296,104 @@ def iter_files(root: str, exclude_dirs: Iterable[str] = ()) -> Iterable[str]:
             yield os.path.join(dirpath, fn)
 
 
+_STAT_FIELDS = ("scanned", "repaired", "renamed", "converted", "clean", "failed", "skipped")
+
+
+def _release_target_lock(target: str, lock_dir: Optional[str]) -> None:
+    if lock_dir:
+        digest = hashlib.sha1(
+            os.path.normcase(target).encode("utf-8", "surrogatepass")
+        ).hexdigest()
+        try:
+            os.unlink(os.path.join(lock_dir, digest + ".lk"))
+        except OSError:
+            pass
+    else:
+        with _TARGET_LOCK:
+            _RESERVED_TARGETS.discard(os.path.normcase(target))
+
+
+def _default_workers() -> int:
+    cpu = os.cpu_count() or 1
+    return max(1, min(4, cpu))
+
+
+def _process_file_safe(path: str, root: str, backup: bool, qdir: str,
+                       log: Log, stats: Stats,
+                       lock_dir: Optional[str] = None) -> None:
+    try:
+        process_file(path, root, backup=backup, qdir=qdir,
+                     log=log, stats=stats, dry_run=False, lock_dir=lock_dir)
+    except Exception as e:
+        stats.add("failed")
+        try:
+            rel = os.path.relpath(path, root)
+        except Exception:
+            rel = path
+        log(f"{rel}: LỖI - {type(e).__name__}: {e}", "err")
+
+
+def _process_file_proc_worker(task):
+    path, root, backup, qdir, lock_dir = task
+    wlog = Log(quiet=True)
+    wstats = Stats()
+    _process_file_safe(path, root, backup, qdir, wlog, wstats, lock_dir)
+    counts = {k: getattr(wstats, k) for k in _STAT_FIELDS}
+    return wlog.lines, counts
+
+
+def _apply_worker_result(lines, counts, log: Log, stats: Stats) -> None:
+    for k in _STAT_FIELDS:
+        n = counts.get(k, 0)
+        if n:
+            stats.add(k, n)
+    for line in lines:
+        log(line)
+
+
+def _run_job_pool(ex, files, base_dir: str, backup: bool, qdir: str,
+                  lock_dir: Optional[str], log: Log, stats: Stats,
+                  completed: set, workers: int) -> None:
+    it = iter(files)
+    pending = {}
+    max_pending = max(4, workers * 4)
+
+    def fill() -> None:
+        while len(pending) < max_pending:
+            try:
+                p = next(it)
+            except StopIteration:
+                return
+            fut = ex.submit(
+                _process_file_proc_worker, (p, base_dir, backup, qdir, lock_dir)
+            )
+            pending[fut] = p
+
+    fill()
+    while pending:
+        done, _ = concurrent.futures.wait(
+            pending.keys(), return_when=concurrent.futures.FIRST_COMPLETED
+        )
+        for fut in done:
+            p = pending.pop(fut)
+            lines, counts = fut.result()
+            completed.add(p)
+            _apply_worker_result(lines, counts, log, stats)
+        fill()
+
+
 def scan_roots(roots: List[str], *, backup: bool, qdir: Optional[str],
                log: Log) -> Stats:
     stats = Stats()
     q_abs = os.path.abspath(hp(qdir)) if (backup and qdir) else None
+    workers = _default_workers()
+    seen = set()
+    jobs: List[Tuple[str, str, List[str]]] = []
     for root in roots:
         root = hp(root)
         if not os.path.exists(root):
             log(f"không tồn tại: {root}", "err")
-            stats.failed += 1
+            stats.add("failed")
             continue
         base_dir = root if os.path.isdir(root) else os.path.dirname(root)
         q = q_abs or (os.path.join(base_dir, QUARANTINE_NAME) if backup else "")
@@ -3200,14 +3402,65 @@ def scan_roots(roots: List[str], *, backup: bool, qdir: Optional[str],
                 os.makedirs(hp(q), exist_ok=True)
             except Exception as e:
                 log(f"không tạo được thư mục backup {q}: {e}", "err")
-                stats.failed += 1
+                stats.add("failed")
                 continue
         log(f"=== {base_dir}")
-        files = list(iter_files(root, [q] if (backup and q) else []))
+        files: List[str] = []
+        for p in iter_files(root, [q] if (backup and q) else []):
+            key = os.path.normcase(os.path.abspath(p))
+            if key in seen:
+                continue
+            seen.add(key)
+            files.append(p)
         log(f"    {len(files)} file .docx/.docm/.doc/.xlsm/.xls")
-        for p in files:
-            process_file(p, base_dir, backup=backup, qdir=q,
-                         log=log, stats=stats, dry_run=False)
+        if files:
+            jobs.append((base_dir, q, files))
+
+    total = sum(len(files) for _, _, files in jobs)
+    lock_dir: Optional[str] = None
+    try:
+        lock_dir = tempfile.mkdtemp(prefix="omr_locks_")
+    except Exception:
+        lock_dir = None
+    pool = None
+    try:
+        if total >= 8 and workers > 1 and lock_dir is not None:
+            try:
+                pool = concurrent.futures.ProcessPoolExecutor(
+                    max_workers=workers,
+                    mp_context=multiprocessing.get_context("spawn"),
+                )
+            except Exception as e:
+                log(f"không tạo được pool đa tiến trình ({e}) - chạy tuần tự", "warn")
+                pool = None
+        for base_dir, q, files in jobs:
+            remaining = files
+            if pool is not None:
+                completed = set()
+                try:
+                    _run_job_pool(pool, files, base_dir, backup, q, lock_dir,
+                                  log, stats, completed, workers)
+                    continue
+                except Exception as e:
+                    log(f"đa tiến trình lỗi ({type(e).__name__}: {e}) - chuyển tuần tự", "warn")
+                    try:
+                        pool.shutdown(wait=True, cancel_futures=True)
+                    except Exception:
+                        pass
+                    pool = None
+                    remaining = [p for p in files if p not in completed]
+            for p in remaining:
+                _process_file_safe(p, base_dir, backup, q, log, stats, lock_dir)
+            with _TARGET_LOCK:
+                _RESERVED_TARGETS.clear()
+    finally:
+        if pool is not None:
+            try:
+                pool.shutdown(wait=True)
+            except Exception:
+                pass
+        if lock_dir:
+            shutil.rmtree(lock_dir, ignore_errors=True)
     log("")
     log(stats.line(), "ok")
     return stats
@@ -3283,4 +3536,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    try:
+        multiprocessing.freeze_support()
+    except Exception:
+        pass
     sys.exit(main())
