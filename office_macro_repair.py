@@ -31,7 +31,7 @@ try:
 except Exception:
     _olefile = None
 APP_NAME = "Office Macro Repair"
-APP_VERSION = "1.5.7"
+APP_VERSION = "1.5.8"
 CT_DOCX = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
 )
@@ -1009,7 +1009,11 @@ def inspect(path: str) -> Finding:
         with open(hp(path), "rb") as f:
             head = f.read(8)
     except OSError as e:
+        if isinstance(e, FileNotFoundError) or getattr(e, "winerror", None) in (2, 3):
+            return Finding(path, "missing", [f"đã biến mất: {e}"], ext)
         return Finding(path, "broken", [f"không đọc được: {e}"], ext)
+    if not head:
+        return Finding(path, "empty", ["file rỗng 0 byte"], ext)
     if head.startswith(b"{\\rtf"):
         fam = "excel" if eff_ext == ".xls" else "word"
         main = "xl/workbook.xml" if fam == "excel" else "word/document.xml"
@@ -2384,12 +2388,168 @@ def _planmaker_convert_exec(src: str, dst: str, timeout: int) -> tuple[bool, str
     )
 
 
+_DOC2DOCX_PATCHED = False
+
+
+def _patch_doc2docx_leniency() -> bool:
+    global _DOC2DOCX_PATCHED
+    if _DOC2DOCX_PATCHED:
+        return True
+    try:
+        import importlib
+
+        conv: Any = importlib.import_module("doc2docx.converter")
+        fn: Any = importlib.import_module("doc2docx.msdoc.footnotes")
+        en: Any = importlib.import_module("doc2docx.msdoc.endnotes")
+        ht: Any = importlib.import_module("doc2docx.msdoc.header_textboxes")
+        sec: Any = importlib.import_module("doc2docx.msdoc.sections")
+        sprm: Any = importlib.import_module("doc2docx.msdoc.sprm")
+        ctr: Any = importlib.import_module("doc2docx.cfb.container")
+        errs: Any = importlib.import_module("doc2docx.errors")
+        invalid_word = errs.InvalidWordDocument
+        invalid_cfb = errs.InvalidCompoundFile
+    except Exception:
+        return False
+
+    def _lenient_load_fat(self: Any) -> tuple[int, ...]:
+        values: list[int] = []
+        entries_per_sector = self.header.sector_size // 4
+        for sector_id in self._fat_sector_ids:
+            sector = self._sector(sector_id)
+            values.extend(struct.unpack_from(f"<{entries_per_sector}I", sector, 0))
+        if len(values) < self._sector_count:
+            values.extend([ctr.FREESECT] * (self._sector_count - len(values)))
+        for sector_id in self._fat_sector_ids:
+            if values[sector_id] != ctr.FATSECT:
+                raise invalid_cfb(
+                    f"FAT sector {sector_id} is not marked FATSECT in the FAT"
+                )
+        return tuple(values)
+
+    ctr.CompoundFile._load_fat = _lenient_load_fat
+
+    orig_read_footnotes = fn.read_footnotes
+
+    def _lenient_read_footnotes(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return orig_read_footnotes(*args, **kwargs)
+        except Exception as e:
+            if isinstance(e, invalid_word):
+                low = str(e).lower()
+                if "footnote" in low or "plcffnd" in low or "ccpftn" in low:
+                    return fn.FootnoteCollection()
+            raise
+
+    conv.read_footnotes = _lenient_read_footnotes
+
+    orig_read_endnotes = en.read_endnotes
+
+    def _lenient_read_endnotes(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return orig_read_endnotes(*args, **kwargs)
+        except Exception as e:
+            if isinstance(e, invalid_word):
+                low = str(e).lower()
+                if "endnote" in low or "plcfend" in low or "ccpedn" in low:
+                    return en.EndnoteCollection()
+            raise
+
+    conv.read_endnotes = _lenient_read_endnotes
+
+    orig_read_shape_anchors = ht.read_shape_anchors
+
+    def _lenient_read_shape_anchors(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return orig_read_shape_anchors(*args, **kwargs)
+        except Exception as e:
+            if isinstance(e, invalid_word):
+                msg = str(e)
+                if (
+                    "repeats shape id" in msg
+                    or "anchor CP values are not increasing" in msg
+                    or "anchor CP points beyond" in msg
+                ):
+                    return {}
+            raise
+
+    ht.read_shape_anchors = _lenient_read_shape_anchors
+    conv.read_shape_anchors = _lenient_read_shape_anchors
+
+    orig_parse_cssa = sprm._parse_cssa
+
+    def _lenient_parse_cssa(operand: bytes) -> Any:
+        try:
+            return orig_parse_cssa(operand)
+        except Exception as e:
+            if not (isinstance(e, invalid_word) and "cell margin exceeds" in str(e)):
+                raise
+            first_cell, limit_cell, side_flags, width_type, _width = struct.unpack_from(
+                "<BBBBH", operand, 1
+            )
+            sides = tuple(
+                name for mask, name in sprm._CELL_MARGIN_SIDES if side_flags & mask
+            )
+            return first_cell, limit_cell, sides, 1440 if width_type == 3 else None
+
+    sprm._parse_cssa = _lenient_parse_cssa
+
+    orig_char_mods = sprm.apply_character_modifiers
+
+    def _lenient_char_modifiers(modifiers: Any, *args: Any, **kwargs: Any) -> Any:
+        clean = []
+        for mod in modifiers:
+            if mod.opcode == 0x4852 and len(mod.operand) >= 2:
+                scale = struct.unpack_from("<H", mod.operand, 0)[0]
+                if not (1 <= scale <= 600):
+                    continue
+            clean.append(mod)
+        return orig_char_mods(tuple(clean), *args, **kwargs)
+
+    for mod_name, mod_obj in list(sys.modules.items()):
+        if (
+            mod_name.startswith("doc2docx")
+            and getattr(mod_obj, "apply_character_modifiers", None) is orig_char_mods
+        ):
+            cast(Any, mod_obj).apply_character_modifiers = _lenient_char_modifiers
+
+    orig_sec_mods = sec._apply_section_modifiers
+
+    def _lenient_sec_modifiers(
+        section: Any, modifiers: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        mods = list(modifiers)
+        col_count = 1
+        for mod in mods:
+            if mod.opcode == 0x500B and len(mod.operand) >= 2:
+                col_count = struct.unpack_from("<H", mod.operand, 0)[0] + 1
+        clean = []
+        for mod in mods:
+            op, operand = mod.opcode, mod.operand
+            if op == 0xF204 and len(operand) >= 3:
+                idx = operand[0]
+                spacing = struct.unpack_from("<H", operand, 1)[0]
+                if idx > 43 or spacing > 31680 or idx >= max(0, col_count - 1):
+                    continue
+            elif op == 0xF203 and len(operand) >= 3:
+                idx = operand[0]
+                width = struct.unpack_from("<H", operand, 1)[0]
+                if idx > 43 or not 718 <= width <= 31680:
+                    continue
+            clean.append(mod)
+        return orig_sec_mods(section, tuple(clean), *args, **kwargs)
+
+    sec._apply_section_modifiers = _lenient_sec_modifiers
+    _DOC2DOCX_PATCHED = True
+    return True
+
+
 def _doc2docx_exec(src: str, dst: str, _timeout: int = 300) -> tuple[bool, str]:
     try:
         from doc2docx import convert as _doc2docx_convert
     except Exception as e:
         return False, "thiếu thư viện doc2docx (%s)" % e
     try:
+        _patch_doc2docx_leniency()
         _doc2docx_convert(src, dst)
         if not os.path.exists(hp(dst)):
             return False, "doc2docx không tạo được file đầu ra"
@@ -3348,6 +3508,9 @@ def process_file(
         stats.add("failed")
         log(f"{rel}: BỎ QUA - {', '.join(f.reasons)}", "err")
         return
+    if f.kind in ("empty", "missing"):
+        stats.add("skipped")
+        return
     if f.kind == "stub":
         stats.add("skipped")
         log(f"{rel}: FILE RỖNG, không sửa - {', '.join(f.reasons)}", "warn")
@@ -3577,7 +3740,10 @@ def iter_files(root: str, exclude_dirs: Iterable[str] = ()) -> Iterable[str]:
     for dirpath, dirnames, filenames in os.walk(root):
         kept = []
         for d in dirnames:
-            if d.lower() == QUARANTINE_NAME:
+            low_d = d.lower()
+            if low_d == QUARANTINE_NAME:
+                continue
+            if low_d in ("$recycle.bin", "system volume information"):
                 continue
             full = os.path.normcase(
                 os.path.realpath(os.path.abspath(os.path.join(dirpath, d)))
@@ -3645,7 +3811,12 @@ def _process_file_safe(
             dry_run=False,
             lock_dir=lock_dir,
         )
+    except FileNotFoundError:
+        stats.add("skipped")
     except Exception as e:
+        if getattr(e, "winerror", None) in (2, 3):
+            stats.add("skipped")
+            return
         stats.add("failed")
         try:
             rel = os.path.relpath(path, root)
