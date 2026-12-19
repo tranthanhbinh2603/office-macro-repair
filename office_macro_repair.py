@@ -1,50 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-office_macro_repair.py — xử lý .docx/.docm/.doc (Word) và .xlsm (Excel), tất cả đều ra file sạch:
-
-  1. .docm nếu chỉ chứa macro m0yv -> dựng lại thành .docx (bỏ hết macro), xoá file .docm gốc.
-     .docm có VBA thật kèm m0yv -> chỉ bỏ phần m0yv (payload customXml/customUI + code chèn
-     vào module), GIỮ NGUYÊN các module VBA thật và giữ đuôi .docm.
-     .docm có VBA thật, không có dấu hiệu m0yv -> giữ nguyên.
-  2. .docx bị đổi đuôi từ .docm mà chưa gỡ sạch -> dựng lại package sạch (hoặc giữ .docm
-     nếu có VBA thật + m0yv).
-  3. .doc
-     - nếu thực chất là package OOXML (docm/docx bị đổi đuôi) -> dựng lại, ra .docx.
-     - nếu là .doc nhị phân (OLE/CFB) -> thử Word COM rồi TextMaker COM (nếu có),
-       cuối cùng fallback thuần Python doc2docx — chạy được cả WinPE không có Office.
-  4. .xls (Excel cũ)
-     - nếu thực chất là package OOXML (xlsx/xlsm đổi đuôi) -> dựng lại đúng .xlsx/.xlsm.
-     - nếu là .xls nhị phân (OLE/CFB) hoặc định dạng Excel cũ khác (XML/HTML/TSV đổi
-       đuôi .xls) -> thử Excel COM rồi PlanMaker COM (nếu có), cuối cùng fallback
-       thuần Python xlrd+openpyxl -> .xlsx sạch, chạy được cả WinPE không có Office.
-  5. .xlsm có m0yv + VBA thật -> bỏ phần m0yv, giữ VBA thật và giữ .xlsm.
-     .xlsm chỉ có macro m0yv -> bỏ hết macro, ra .xlsx.
-     .xlsm không có dấu hiệu m0yv -> giữ nguyên.
-
-Các đuôi khác (.rtf, .dotx, .dotm, .pdf, .xlsx...) KHÔNG đụng tới.
-
-Giữ nguyên word/document.xml (text, bảng, style, ảnh). Bỏ phần thực thi m0yv:
-vbaProject.bin (khi không có VBA thật), vbaData, customUI m0yv, customXml payload
-(<tag>base64 lớn</tag>), _xmlsignatures, webextensions, w:attachedTemplate và các
-relationship tương ứng. Với VBA thật bị chèn code m0yv: gỡ block khai báo/loader/call
-trong module (kể cả bị chèn ở cuối file), nén lại MS-OVBA và dựng lại CFB.
-word/embeddings + word/activeX được GIỮ (tham chiếu inline, xoá sẽ hỏng file);
-Equation/MathType/PBrush và workbook OOXML không macro được nhận diện là an toàn,
-part nhúng lạ mới cảnh báo.
-
-Đường dẫn Unicode/tiếng Việt nhiều khoảng cách, path > 260 ký tự (\\\\?\\ prefix).
-
-CLI:
-  python office_macro_repair.py [PATH ...] [--quarantine DIR]
-
-  - Không truyền PATH: quét toàn bộ ổ đĩa cố định/removable (đệ quy), không backup.
-  - Có --quarantine DIR: backup bản gốc vào DIR trước khi sửa.
-  - Luôn quét đệ quy, luôn convert .doc nhị phân qua Word, luôn in log.
-  - Chạy song song đa tiến trình mặc định khi có nhiều file (tối đa 4 tiến trình;
-    convert COM tự tuần tự hóa), ít file thì chạy tuần tự cho gọn.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -62,80 +15,76 @@ import sys
 import tempfile
 import threading
 import time
-import zipfile
-from dataclasses import dataclass, field
-from typing import Iterable, List, Optional, Tuple
-from urllib.parse import unquote
 import xml.etree.ElementTree as ET
+import zipfile
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any, cast
+from urllib.parse import unquote
+
+from defusedxml.common import DefusedXmlException
+from defusedxml.ElementTree import fromstring as safe_fromstring
 
 try:
     import olefile as _olefile
 except Exception:
     _olefile = None
-
-# --------------------------------------------------------------------------- #
-# định danh ứng dụng (CI đọc 2 hằng số này để build + đặt tag release)
-# --------------------------------------------------------------------------- #
 APP_NAME = "Office Macro Repair"
-APP_VERSION = "1.5.4"
-
-# --------------------------------------------------------------------------- #
-# hằng số định dạng
-# --------------------------------------------------------------------------- #
-CT_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+APP_VERSION = "1.5.5"
+CT_DOCX = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+)
 CT_DOCM = "application/vnd.ms-word.document.macroEnabled.main+xml"
-CT_DOTX = "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"
+CT_DOTX = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"
+)
 CT_DOTM = "application/vnd.ms-word.template.macroEnabledTemplate.main+xml"
 CT_XLSM = "application/vnd.ms-excel.sheet.macroEnabled.main+xml"
 CT_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
-
-MACRO_MAIN_CT = {CT_DOCM, CT_DOTM, "application/vnd.ms-word.document.macroEnabledTemplate.main+xml"}
+MACRO_MAIN_CT = {
+    CT_DOCM,
+    CT_DOTM,
+    "application/vnd.ms-word.document.macroEnabledTemplate.main+xml",
+}
 TEMPLATE_MAIN_CT = {CT_DOTX, CT_DOTM}
-
 REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
-
-# relationship type bị bỏ khi gỡ toàn bộ macro (strip); chế độ giữ macro chỉ bỏ rel trỏ part đã xoá
 DROP_REL_TYPES = (
-    "vbaproject", "vbadata", "customui", "ui/extensibility",
+    "vbaproject",
+    "vbadata",
+    "customui",
+    "ui/extensibility",
     "attachedtemplate",
 )
-
 DROP_PART_PREFIX = (
-    "word/vbaproject", "word/vbadata", "customui/",
-    "_xmlsignatures/", "word/webextensions/",
-    "xl/vbaproject", "xl/vbadata",
+    "word/vbaproject",
+    "word/vbadata",
+    "customui/",
+    "_xmlsignatures/",
+    "word/webextensions/",
+    "xl/vbaproject",
+    "xl/vbadata",
 )
-
-# các part nhúng được giữ nguyên nhưng cần phân loại trước khi cảnh báo
 WARN_PART_PREFIX = ("word/embeddings/", "word/activex/")
-
-# CHỈ các đuôi này được quét:
-#   .docx/.docm/.doc (Word), .xlsm/.xls (Excel — .xls được chuyển sang .xlsx sạch)
 OFFICE_EXT_IN = {".docx", ".docm", ".doc", ".xlsm", ".xls"}
 WORD_EXT_OUT = ".docx"
 EXCEL_EXT_OUT = ".xlsx"
-
 QUARANTINE_NAME = "_quarantine_docx"
-
-# base64/blob nhúng trong customXml (mẫu m0yv: <tag>base64 ~1 MB</tag>)
-RE_B64_BLOB = re.compile(rb"[A-Za-z0-9+/]{65536,}={0,2}")
+RE_B64_BLOB = re.compile(b"[A-Za-z0-9+/]{65536,}={0,2}")
 RE_M0YV_XML_PAYLOAD = re.compile(
-    rb"^\s*<([A-Za-z][A-Za-z0-9_-]{0,15})>\s*([A-Za-z0-9+/=\r\n\t ]{65536,})\s*</\1>\s*$"
+    b"^\\s*<([A-Za-z][A-Za-z0-9_-]{0,15})>\\s*([A-Za-z0-9+/=\\r\\n\\t ]{65536,})\\s*</\\1>\\s*$"
 )
-RE_PCPP = re.compile(rb"<pcpp\b", re.I)
-RE_CUSTOMUI_ONLOAD = re.compile(rb"onLoad\s*=\s*(?:\"([^\"]+)\"|'([^']+)')", re.I)
+RE_PCPP = re.compile(b"<pcpp\\b", re.IGNORECASE)
+RE_CUSTOMUI_ONLOAD = re.compile(
+    b"onLoad\\s*=\\s*(?:\\\"([^\\\"]+)\\\"|'([^']+)')", re.IGNORECASE
+)
+RE_DDE_FIELD = re.compile(
+    b"(?:DDEAUTO|DDE|INCLUDETEXT|INCLUDEPICTURE)\\s", re.IGNORECASE
+)
+RE_ALTCHUNK = b"<w:altChunk"
 
-# field nguy hiểm (chỉ cảnh báo, không sửa nội dung)
-RE_DDE_FIELD = re.compile(rb'(?:DDEAUTO|DDE|INCLUDETEXT|INCLUDEPICTURE)\s', re.I)
-RE_ALTCHUNK = rb"<w:altChunk"
 
-
-# --------------------------------------------------------------------------- #
-# tiện ích đường dẫn Windows (Unicode, khoảng cách, >260 ký tự)
-# --------------------------------------------------------------------------- #
 def hp(p: os.PathLike | str) -> str:
-    """Chuẩn hoá path tuyệt đối; thêm \\\\?\\ trên Windows khi dài, hỗ trợ Unicode."""
     s = os.path.abspath(os.fspath(p))
     if os.name != "nt":
         return s
@@ -152,7 +101,7 @@ def hp(p: os.PathLike | str) -> str:
 def ensure_writable(path: str) -> None:
     try:
         p = hp(path)
-        if os.path.exists(p) and not os.access(p, os.W_OK):
+        if os.path.exists(p) and (not os.access(p, os.W_OK)):
             os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
     except OSError:
         pass
@@ -169,17 +118,20 @@ def unique_path(path: str) -> str:
     raise RuntimeError(f"không tìm được tên trống cho {path}")
 
 
-# --------------------------------------------------------------------------- #
-# log
-# --------------------------------------------------------------------------- #
 class Log:
     def __init__(self, quiet: bool = False):
         self.quiet = quiet
-        self.lines: List[str] = []
+        self.lines: list[str] = []
         self.lock = threading.Lock()
 
     def __call__(self, msg: str = "", level: str = "info") -> None:
-        prefix = {"info": "", "ok": "[+] ", "warn": "[!] ", "err": "[x] ", "skip": "[-] "}.get(level, "")
+        prefix = {
+            "info": "",
+            "ok": "[+] ",
+            "warn": "[!] ",
+            "err": "[x] ",
+            "skip": "[-] ",
+        }.get(level, "")
         line = f"{prefix}{msg}"
         with self.lock:
             self.lines.append(line)
@@ -190,23 +142,17 @@ class Log:
                     pass
 
 
-# --------------------------------------------------------------------------- #
-# đọc / sửa package OOXML
-# --------------------------------------------------------------------------- #
 def _read_part(zf: zipfile.ZipFile, name: str) -> bytes:
     return zf.read(name)
 
 
-# --------------------------------------------------------------------------- #
-# m0yv: nhận dạng payload/customUI, giải nén MS-OVBA, làm sạch VBA project
-# --------------------------------------------------------------------------- #
 def _local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
 def _is_m0yv_customxml(name: str, data: bytes) -> bool:
     low = name.replace("\\", "/").lower()
-    if not (low.startswith("customxml/") or low.startswith("xl/customxml/")):
+    if not (low.startswith(("customxml/", "xl/customxml/"))):
         return False
     if not low.endswith(".xml"):
         return False
@@ -215,10 +161,7 @@ def _is_m0yv_customxml(name: str, data: bytes) -> bool:
         body = body[3:]
     if RE_M0YV_XML_PAYLOAD.match(body):
         return True
-    # biến thể cũ dùng <pcpp> chứa blob
-    if RE_PCPP.search(body[:4096]) and len(body) >= 65536:
-        return True
-    return False
+    return bool(RE_PCPP.search(body[:4096]) and len(body) >= 65536)
 
 
 def _is_m0yv_customui(name: str, data: bytes, loader_names: Iterable[str]) -> bool:
@@ -233,14 +176,20 @@ def _is_m0yv_customui(name: str, data: bytes, loader_names: Iterable[str]) -> bo
     cb = (m.group(1) or m.group(2) or b"").decode("latin-1", "ignore")
     if cb.lower() in {n.lower() for n in loader_names}:
         return True
-    # template m0yv độc lập: customUI rỗng chỉ có onLoad="OnRibbonLoad"
     if cb.lower() == "onribbonload":
         lowtxt = data.lower()
         has_children = any(
             tok in lowtxt
             for tok in (
-                b"<tab", b"<ribbon", b"<group", b"<button", b"<menu",
-                b"<splitbutton", b"<togglebutton", b"<combo", b"<drop",
+                b"<tab",
+                b"<ribbon",
+                b"<group",
+                b"<button",
+                b"<menu",
+                b"<splitbutton",
+                b"<togglebutton",
+                b"<combo",
+                b"<drop",
             )
         )
         if not has_children and len(data) < 512:
@@ -249,7 +198,6 @@ def _is_m0yv_customui(name: str, data: bytes, loader_names: Iterable[str]) -> bo
 
 
 def _ovba_decompress(data: bytes) -> bytes:
-    """Giải nén CompressedContainer theo MS-OVBA 2.4.1."""
     if not data or data[0] != 1:
         raise ValueError("missing container signature")
     out = bytearray()
@@ -259,11 +207,11 @@ def _ovba_decompress(data: bytes) -> bytes:
         if pos + 2 > n:
             raise ValueError("truncated chunk header")
         chunk_start = pos
-        hdr = data[pos] | (data[pos + 1] << 8)
+        hdr = data[pos] | data[pos + 1] << 8
         pos += 2
-        size = (hdr & 0x0FFF) + 3
-        sig = (hdr >> 12) & 7
-        flag = (hdr >> 15) & 1
+        size = (hdr & 4095) + 3
+        sig = hdr >> 12 & 7
+        flag = hdr >> 15 & 1
         if sig != 3:
             raise ValueError("bad chunk sig")
         end = min(n, chunk_start + size)
@@ -282,16 +230,16 @@ def _ovba_decompress(data: bytes) -> bytes:
             for bit in range(8):
                 if pos >= end:
                     break
-                if (fb >> bit) & 1:
+                if fb >> bit & 1:
                     if pos + 2 > end:
                         raise ValueError("truncated token")
-                    tok = data[pos] | (data[pos + 1] << 8)
+                    tok = data[pos] | data[pos + 1] << 8
                     pos += 2
                     diff = len(out) - chunk_out_start
                     bit_count = max((diff - 1).bit_length() if diff > 1 else 0, 4)
-                    length_mask = 0xFFFF >> bit_count
+                    length_mask = 65535 >> bit_count
                     length = (tok & length_mask) + 3
-                    offset = ((tok & (0xFFFF ^ length_mask)) >> (16 - bit_count)) + 1
+                    offset = ((tok & (65535 ^ length_mask)) >> 16 - bit_count) + 1
                     src = len(out) - offset
                     if offset == 0 or src < chunk_out_start:
                         raise ValueError("bad copy offset")
@@ -305,8 +253,7 @@ def _ovba_decompress(data: bytes) -> bytes:
     return bytes(out)
 
 
-def _ovba_compress_chunk(chunk: bytes) -> Optional[bytes]:
-    """Nén một chunk <=4096 byte thành CompressedChunk (header + payload); None nếu >4098."""
+def _ovba_compress_chunk(chunk: bytes) -> bytes | None:
     n = len(chunk)
     payload = bytearray()
     pos = 0
@@ -327,7 +274,7 @@ def _ovba_compress_chunk(chunk: bytes) -> Optional[bytes]:
             if cands:
                 diff = pos
                 bit_count = max((diff - 1).bit_length() if diff > 1 else 0, 4)
-                max_len = min((0xFFFF >> bit_count) + 3, n - pos)
+                max_len = min((65535 >> bit_count) + 3, n - pos)
                 max_off = min(pos, 1 << bit_count)
                 for prev in reversed(cands[-64:]):
                     off = pos - prev
@@ -344,7 +291,7 @@ def _ovba_compress_chunk(chunk: bytes) -> Optional[bytes]:
             if best_len >= 3:
                 diff = pos
                 bit_count = max((diff - 1).bit_length() if diff > 1 else 0, 4)
-                token = ((best_off - 1) << (16 - bit_count)) | (best_len - 3)
+                token = best_off - 1 << 16 - bit_count | best_len - 3
                 flag |= 1 << bit
                 toks.append(struct.pack("<H", token))
                 step = best_len
@@ -365,12 +312,11 @@ def _ovba_compress_chunk(chunk: bytes) -> Optional[bytes]:
             payload += t
         if len(payload) + 2 > 4098:
             return None
-    header = 0xB000 | (len(payload) - 1)
+    header = 45056 | len(payload) - 1
     return struct.pack("<H", header) + bytes(payload)
 
 
 def _ovba_encode(source: bytes) -> bytes:
-    """Đóng gói source thành CompressedContainer MS-OVBA (nén LZ, fallback RawChunk)."""
     out = bytearray(b"\x01")
     n = len(source)
     i = 0
@@ -379,7 +325,6 @@ def _ovba_encode(source: bytes) -> bytes:
         enc = _ovba_compress_chunk(chunk)
         if enc is None:
             if len(chunk) != 4096:
-                # chia nhỏ phần đuôi không nén được
                 j = 0
                 while j < len(chunk):
                     sub = chunk[j : j + 512]
@@ -390,24 +335,22 @@ def _ovba_encode(source: bytes) -> bytes:
                     j += len(sub)
                 i += len(chunk)
                 continue
-            enc = b"\xff\x3f" + chunk
+            enc = b"\xff?" + chunk
         out += enc
         i += len(chunk)
     return bytes(out)
 
 
 def _ovba_encode_raw(source: bytes) -> bytes:
-    """Đóng gói source thành CompressedContainer dạng RawChunk (hợp lệ MS-OVBA)."""
-    pad = (-len(source)) % 4096
+    pad = -len(source) % 4096
     src = source + b" " * pad
     out = bytearray(b"\x01")
     for i in range(0, len(src), 4096):
-        out += b"\xff\x3f" + src[i : i + 4096]
+        out += b"\xff?" + src[i : i + 4096]
     return bytes(out)
 
 
 def _dir_module_offsets(dir_bytes: bytes) -> dict:
-    """Tìm vị trí field MODULEOFFSET (4 byte) cho từng module trong stream VBA/dir đã giải nén."""
     out = {}
     name_records = []
     start = 0
@@ -417,15 +360,17 @@ def _dir_module_offsets(dir_bytes: bytes) -> dict:
             break
         start = i + 1
         size = struct.unpack_from("<I", dir_bytes, i + 2)[0]
-        if not (1 <= size <= 128) or i + 6 + size > len(dir_bytes):
+        if not 1 <= size <= 128 or i + 6 + size > len(dir_bytes):
             continue
         raw_name = dir_bytes[i + 6 : i + 6 + size]
         if not all(32 <= b < 127 for b in raw_name):
             continue
         name_records.append((i, i + 6 + size, raw_name.decode("latin-1").lower()))
-    pat = b"\x31\x00\x04\x00\x00\x00"
-    for idx, (rec_i, data_end, name) in enumerate(name_records):
-        limit = name_records[idx + 1][0] if idx + 1 < len(name_records) else len(dir_bytes)
+    pat = b"1\x00\x04\x00\x00\x00"
+    for idx, (_rec_i, data_end, name) in enumerate(name_records):
+        limit = (
+            name_records[idx + 1][0] if idx + 1 < len(name_records) else len(dir_bytes)
+        )
         p = dir_bytes.find(pat, data_end, limit)
         if p < 0:
             continue
@@ -435,11 +380,6 @@ def _dir_module_offsets(dir_bytes: bytes) -> dict:
 
 
 def _find_module_source_ex(stream: bytes):
-    """Tìm offset + source của module stream VBA; trả (off, source, end_container).
-
-    Ưu tiên container kết thúc đúng cuối stream; nếu có byte lạ nối thêm phía dưới
-    container thì vẫn nhận ra source và trả end_container để dựng lại CFB bỏ phần dư.
-    """
     n = len(stream)
     exact = []
     loose = []
@@ -452,11 +392,11 @@ def _find_module_source_ex(stream: bytes):
         pos = off + 1
         ends = []
         while pos + 2 <= n:
-            hdr = stream[pos] | (stream[pos + 1] << 8)
-            if ((hdr >> 12) & 7) != 3:
+            hdr = stream[pos] | stream[pos + 1] << 8
+            if hdr >> 12 & 7 != 3:
                 break
-            size = (hdr & 0xFFF) + 3
-            if size < 3 or size > 4098 or (((hdr >> 15) & 1) == 0 and size != 4098):
+            size = (hdr & 4095) + 3
+            if size < 3 or size > 4098 or (hdr >> 15 & 1 == 0 and size != 4098):
                 break
             if pos + size > n:
                 break
@@ -476,7 +416,14 @@ def _find_module_source_ex(stream: bytes):
         head = dec[:200]
         if any(
             m in head
-            for m in (b"Attribute VB_Name", b"Option ", b"Sub ", b"Function ", b"Private ", b"Public ")
+            for m in (
+                b"Attribute VB_Name",
+                b"Option ",
+                b"Sub ",
+                b"Function ",
+                b"Private ",
+                b"Public ",
+            )
         ):
             return off, dec, end
     return None, None, None
@@ -488,24 +435,29 @@ def _find_module_source(stream: bytes):
 
 
 PROC_START_RE = re.compile(
-    rb"^\s*(?:(?:Public|Private|Friend)\s+)?(?:Static\s+)?(?:Sub|Function|Property\s+(?:Get|Let|Set))\s+([A-Za-z_][A-Za-z0-9_]*)\b",
-    re.I,
+    b"^\\s*(?:(?:Public|Private|Friend)\\s+)?(?:Static\\s+)?(?:Sub|Function|Property\\s+(?:Get|Let|Set))\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+    re.IGNORECASE,
 )
-PROC_END_RE = re.compile(rb"^\s*End\s+(?:Sub|Function|Property)\b", re.I)
+PROC_END_RE = re.compile(b"^\\s*End\\s+(?:Sub|Function|Property)\\b", re.IGNORECASE)
 M0YV_COMMENT_RE = re.compile(
-    rb"(?:hej amiko|detektosignaturon|FuckIndustry|PE-infektilo|makroviruso|DILDO|29A|"
-    rb"vi pensas, ke vi devas|car gi degeneris|kie dosierinfektilo|sufoki)",
-    re.I,
+    b"(?:hej amiko|detektosignaturon|FuckIndustry|PE-infektilo|makroviruso|DILDO|29A|vi pensas, ke vi devas|car gi degeneris|kie dosierinfektilo|sufoki)",
+    re.IGNORECASE,
 )
-M0YV_API_RE = re.compile(rb"\b(?:VirtualAlloc|VirtualProtect|RtlMoveMemory|CreateThread|WaitForSingleObject)\b")
+M0YV_API_RE = re.compile(
+    b"\\b(?:VirtualAlloc|VirtualProtect|RtlMoveMemory|CreateThread|WaitForSingleObject)\\b"
+)
 M0YV_CONST_RE = re.compile(
-    rb"^\s*(?:Public\s+|Private\s+)?Const\s+(?:MEM_COMMIT|MEM_RESERVE|PAGE_READWRITE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE)\b",
-    re.I,
+    b"^\\s*(?:Public\\s+|Private\\s+)?Const\\s+(?:MEM_COMMIT|MEM_RESERVE|PAGE_READWRITE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE)\\b",
+    re.IGNORECASE,
 )
-M0YV_RIBBON_RE = re.compile(rb"^\s*(?:Public|Private|Dim)\s+ribbon\s+As\s+IRibbonUI\b", re.I)
+M0YV_RIBBON_RE = re.compile(
+    b"^\\s*(?:Public|Private|Dim)\\s+ribbon\\s+As\\s+IRibbonUI\\b", re.IGNORECASE
+)
 
 
-def _clean_vba_module_source(src: bytes, extra_loader_names: Iterable[str] = ()) -> Tuple[bytes, List[str]]:
+def _clean_vba_module_source(
+    src: bytes, extra_loader_names: Iterable[str] = ()
+) -> tuple[bytes, list[str]]:
     lines = src.splitlines(keepends=True)
 
     def content(ln: bytes) -> bytes:
@@ -533,7 +485,6 @@ def _clean_vba_module_source(src: bytes, extra_loader_names: Iterable[str] = ())
                 i = j + 1
                 continue
         i += 1
-
     loader_ranges = []
     loader_names = []
     for a, b, name in procs:
@@ -542,52 +493,50 @@ def _clean_vba_module_source(src: bytes, extra_loader_names: Iterable[str] = ())
             b"VirtualAlloc" in body
             or b"RtlMoveMemory" in body
             or b"CreateThread" in body
-            or b"MSXML2.DOMDocument" in body
-            or b"bin.base64" in body
+            or (b"MSXML2.DOMDocument" in body)
+            or (b"bin.base64" in body)
         ):
             loader_ranges.append((a, b))
             loader_names.append(name)
-
     marked = [False] * len(lines)
-    # kể cả module không tìm thấy loader nhưng còn block khai báo/const m0yv
     any_marker = False
     for a, b in loader_ranges:
         for k in range(a, b + 1):
             marked[k] = True
         any_marker = True
-
     k = 0
     while k < len(lines):
         c = content(lines[k])
-        if re.match(rb"^\s*#If\s+Win64\b", c, re.I):
+        if re.match(b"^\\s*#If\\s+Win64\\b", c, re.IGNORECASE):
             depth = 1
             j = k + 1
             while j < len(lines):
                 cj = content(lines[j])
-                if re.match(rb"^\s*#If\b", cj, re.I):
+                if re.match(b"^\\s*#If\\b", cj, re.IGNORECASE):
                     depth += 1
-                elif re.match(rb"^\s*#End\s+If\b", cj, re.I):
+                elif re.match(b"^\\s*#End\\s+If\\b", cj, re.IGNORECASE):
                     depth -= 1
                     if depth == 0:
                         break
                 j += 1
             if j < len(lines):
                 block = b"".join(lines[k : j + 1])
-                if b"Lib \"kernel32\"" in block and M0YV_API_RE.search(block) and b"Declare" in block:
+                if (
+                    b'Lib "kernel32"' in block
+                    and M0YV_API_RE.search(block)
+                    and (b"Declare" in block)
+                ):
                     for t in range(k, j + 1):
                         marked[t] = True
                     any_marker = True
                 k = j + 1
                 continue
         k += 1
-
     for idx, ln in enumerate(lines):
         c = content(ln)
         if M0YV_CONST_RE.match(c) or M0YV_RIBBON_RE.match(c):
             marked[idx] = True
             any_marker = True
-
-    # block comment chứa văn bản đặc trưng m0yv
     idx = 0
     while idx < len(lines):
         if content(lines[idx]).lstrip().startswith(b"'"):
@@ -601,22 +550,23 @@ def _clean_vba_module_source(src: bytes, extra_loader_names: Iterable[str] = ())
             idx = j
         else:
             idx += 1
-
     all_names = []
     for n in list(loader_names) + list(extra_loader_names):
         if n and n not in all_names:
             all_names.append(n)
-
-    if not any_marker and not all_names:
+    if not any_marker and (not all_names):
         return src, []
+    kept = (
+        [ln for idx, ln in enumerate(lines) if not marked[idx]]
+        if any_marker
+        else list(lines)
+    )
 
-    kept = [ln for idx, ln in enumerate(lines) if not marked[idx]] if any_marker else list(lines)
-
-    def is_call_line(c: bytes) -> bool:
-        s = c.strip()
+    def is_call_line(line_bytes: bytes) -> bool:
+        s = line_bytes.strip()
         for name in all_names:
             nb = re.escape(name.encode("latin-1"))
-            if re.match(rb"^(?:Call\s+)?" + nb + rb"\s*(?:\(\))?$", s, re.I):
+            if re.match(b"^(?:Call\\s+)?" + nb + b"\\s*(?:\\(\\))?$", s, re.IGNORECASE):
                 return True
         return False
 
@@ -636,11 +586,11 @@ def _has_genuine_vba_code(src: bytes) -> bool:
             continue
         if s.startswith(b"Attribute "):
             continue
-        if re.match(rb"^Option\s+\w+", s, re.I):
+        if re.match(b"^Option\\s+\\w+", s, re.IGNORECASE):
             continue
         if s.startswith(b"'"):
             continue
-        if re.match(rb"^Rem\b", s, re.I):
+        if re.match(b"^Rem\\b", s, re.IGNORECASE):
             continue
         return True
     return False
@@ -660,7 +610,6 @@ def _read_cfb_streams(vba_bytes: bytes):
 
 
 def _rebuild_cfb(streams: dict, storages: set) -> bytes:
-    """Dựng lại compound file qua Windows Structured Storage (ole32)."""
     if os.name != "nt":
         raise RuntimeError("không dựng được CFB ngoài Windows")
     from ctypes import wintypes
@@ -678,7 +627,7 @@ def _rebuild_cfb(streams: dict, storages: set) -> bytes:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     ole32.StgCreateDocfile.restype = hr_t
-    stgm = 0x1000 | 0x2 | 0x10  # CREATE | READWRITE | SHARE_EXCLUSIVE
+    stgm = 4096 | 2 | 16
 
     def vcall(obj, idx, restype, argtypes, *args):
         vtbl = ctypes.cast(
@@ -697,7 +646,7 @@ def _rebuild_cfb(streams: dict, storages: set) -> bytes:
         root = ctypes.c_void_p()
         hr = ole32.StgCreateDocfile(tmp, stgm, 0, ctypes.byref(root))
         if hr < 0:
-            raise OSError("StgCreateDocfile lỗi %#x" % (hr & 0xFFFFFFFF))
+            raise OSError("StgCreateDocfile lỗi %#x" % (hr & 4294967295))
         created[()] = root
         for sp in sorted(storages, key=len):
             if not sp:
@@ -705,40 +654,72 @@ def _rebuild_cfb(streams: dict, storages: set) -> bytes:
             parent = created[sp[:-1]]
             child = ctypes.c_void_p()
             hr = vcall(
-                parent, 5, hr_t,
-                [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)],
-                sp[-1], stgm, 0, 0, ctypes.byref(child),
+                parent,
+                5,
+                hr_t,
+                [
+                    wintypes.LPCWSTR,
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ],
+                sp[-1],
+                stgm,
+                0,
+                0,
+                ctypes.byref(child),
             )
             if hr < 0:
-                raise OSError("CreateStorage lỗi %#x" % (hr & 0xFFFFFFFF))
+                raise OSError("CreateStorage lỗi %#x" % (hr & 4294967295))
             created[sp] = child
         for path, data in streams.items():
             parent = created[path[:-1]]
             stm = ctypes.c_void_p()
             hr = vcall(
-                parent, 3, hr_t,
-                [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)],
-                path[-1], stgm, 0, 0, ctypes.byref(stm),
+                parent,
+                3,
+                hr_t,
+                [
+                    wintypes.LPCWSTR,
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ],
+                path[-1],
+                stgm,
+                0,
+                0,
+                ctypes.byref(stm),
             )
             if hr < 0:
-                raise OSError("CreateStream lỗi %#x" % (hr & 0xFFFFFFFF))
+                raise OSError("CreateStream lỗi %#x" % (hr & 4294967295))
             try:
                 if data:
                     buf = ctypes.create_string_buffer(data, len(data))
                     written = wintypes.ULONG(0)
                     hr = vcall(
-                        stm, 4, hr_t,
-                        [ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)],
-                        buf, len(data), ctypes.byref(written),
+                        stm,
+                        4,
+                        hr_t,
+                        [
+                            ctypes.c_void_p,
+                            wintypes.ULONG,
+                            ctypes.POINTER(wintypes.ULONG),
+                        ],
+                        buf,
+                        len(data),
+                        ctypes.byref(written),
                     )
                     if hr < 0 or written.value != len(data):
-                        raise OSError("Write stream lỗi %#x" % (hr & 0xFFFFFFFF))
+                        raise OSError("Write stream lỗi %#x" % (hr & 4294967295))
             finally:
                 vcall(stm, 2, wintypes.ULONG, [])
         for sp, ptr in reversed(list(created.items())):
             hr = vcall(ptr, 9, hr_t, [wintypes.DWORD], 0)
             if hr < 0:
-                raise OSError("Commit storage lỗi %#x" % (hr & 0xFFFFFFFF))
+                raise OSError("Commit storage lỗi %#x" % (hr & 4294967295))
             vcall(ptr, 2, wintypes.ULONG, [])
             created.pop(sp, None)
         root = None
@@ -758,8 +739,7 @@ def _rebuild_cfb(streams: dict, storages: set) -> bytes:
 
 
 def _analyze_vba_project(vba_bytes: bytes) -> dict:
-    """Đọc VBA project, tìm code m0yv, làm sạch source và trả về bytes CFB mới nếu sửa."""
-    info = {
+    info: dict[str, Any] = {
         "ok": False,
         "error": None,
         "m0yv": False,
@@ -786,16 +766,22 @@ def _analyze_vba_project(vba_bytes: bytes) -> dict:
                 continue
             module_paths.append(path)
     parsed = []
-    unparsed_m0yv_modules: List[str] = []
+    unparsed_m0yv_modules: list[str] = []
     stream_trailing = []
-    loader_union: List[str] = []
+    loader_union: list[str] = []
     for path in module_paths:
         off, src, end = _find_module_source_ex(streams[path])
         if src is None:
             raw_mod = streams[path]
             if any(
                 tok in raw_mod
-                for tok in (b"VirtualAlloc", b"RtlMoveMemory", b"CreateThread", b"CustomXMLParts", b"MSXML2")
+                for tok in (
+                    b"VirtualAlloc",
+                    b"RtlMoveMemory",
+                    b"CreateThread",
+                    b"CustomXMLParts",
+                    b"MSXML2",
+                )
             ):
                 unparsed_m0yv_modules.append(path[1])
             continue
@@ -806,12 +792,11 @@ def _analyze_vba_project(vba_bytes: bytes) -> dict:
             if n not in loader_union:
                 loader_union.append(n)
         parsed.append((path, off, src, cleaned))
-    # pass 2 với toàn bộ loader name (phòng trường hợp call nằm module khác)
     modules = []
     any_m0yv = False
     any_legit = False
     new_streams = {}
-    for path, off, src, _cleaned1 in parsed:
+    for path, _off, src, _cleaned1 in parsed:
         cleaned, names = _clean_vba_module_source(src, loader_union)
         changed = cleaned != src
         if changed or names:
@@ -845,13 +830,19 @@ def _analyze_vba_project(vba_bytes: bytes) -> dict:
     if len(vba_bytes) >= 32:
         sector_shift = struct.unpack_from("<H", vba_bytes, 30)[0]
         if sector_shift in (9, 12):
-            trailing = (len(vba_bytes) % (1 << sector_shift)) != 0
-    if any_legit and (new_streams or trailing) and not unparsed_m0yv_modules:
+            trailing = len(vba_bytes) % (1 << sector_shift) != 0
+    if any_legit and (new_streams or trailing) and (not unparsed_m0yv_modules):
         try:
             streams2 = dict(streams)
             if new_streams:
                 dir_path = next(
-                    (p for p in streams if len(p) == 2 and p[0].lower() == "vba" and p[1].lower() == "dir"),
+                    (
+                        p
+                        for p in streams
+                        if len(p) == 2
+                        and p[0].lower() == "vba"
+                        and (p[1].lower() == "dir")
+                    ),
                     None,
                 )
                 if dir_path is None:
@@ -861,7 +852,9 @@ def _analyze_vba_project(vba_bytes: bytes) -> dict:
                 for path in new_streams:
                     mname = path[1].lower()
                     if mname not in offs:
-                        raise RuntimeError(f"không thấy MODULEOFFSET của module {path[1]} trong dir")
+                        raise RuntimeError(
+                            f"không thấy MODULEOFFSET của module {path[1]} trong dir"
+                        )
                     pos, _old = offs[mname]
                     dir_dec = dir_dec[:pos] + struct.pack("<I", 0) + dir_dec[pos + 4 :]
                 streams2.update(new_streams)
@@ -872,10 +865,10 @@ def _analyze_vba_project(vba_bytes: bytes) -> dict:
     return info
 
 
-def _main_part_ct(ct_xml: bytes, part_name: str = "word/document.xml") -> Optional[str]:
+def _main_part_ct(ct_xml: bytes, part_name: str = "word/document.xml") -> str | None:
     try:
-        root = ET.fromstring(ct_xml)
-    except ET.ParseError:
+        root = safe_fromstring(ct_xml)
+    except ET.ParseError, DefusedXmlException:
         return None
     want = part_name.lstrip("/").lower()
     for el in root:
@@ -891,17 +884,12 @@ def _is_ole(data: bytes) -> bool:
 
 
 def _ole_kind(data: bytes) -> str:
-    if b"EncryptedPackage" in data[:0x2000] + data[-0x2000:]:
+    if b"EncryptedPackage" in data[:8192] + data[-8192:]:
         return "encrypted"
     return "ole"
 
 
-def _classify_embedded_part(name: str, data: bytes) -> Tuple[bool, str]:
-    """Phân loại part nhúng để cảnh báo đúng chỗ.
-
-    Equation/MathType/PBrush và workbook OOXML không macro là đối tượng nội dung
-    bình thường (giữ nguyên vì document.xml tham chiếu inline), không cần cảnh báo.
-    """
+def _classify_embedded_part(_name: str, data: bytes) -> tuple[bool, str]:
     if _is_ole(data):
         if _olefile is None:
             return False, "OLE"
@@ -919,7 +907,7 @@ def _classify_embedded_part(name: str, data: bytes) -> Tuple[bool, str]:
                         raw = ole.openstream(e).read()
                         cls = " ".join(
                             m.decode("latin-1", "replace")
-                            for m in re.findall(rb"[ -~]{3,}", raw)
+                            for m in re.findall(b"[ -~]{3,}", raw)
                         )
                         break
                 low_cls = cls.lower()
@@ -927,8 +915,12 @@ def _classify_embedded_part(name: str, data: bytes) -> Tuple[bool, str]:
                     return True, "equation"
                 if "pbrush" in low_cls or "bitmap image" in low_cls:
                     return True, "paint"
-                if (not low_cls or "package" in low_cls or "word.document" in low_cls
-                        or "excel.sheet" in low_cls):
+                if (
+                    not low_cls
+                    or "package" in low_cls
+                    or "word.document" in low_cls
+                    or ("excel.sheet" in low_cls)
+                ):
                     return False, "OLE " + (cls[:70] or "không rõ lớp")
                 return False, "OLE " + cls[:70]
             finally:
@@ -941,13 +933,27 @@ def _classify_embedded_part(name: str, data: bytes) -> Tuple[bool, str]:
                 names = zf.namelist()
                 for n in names:
                     ln = n.lower()
-                    if any(k in ln for k in ("vbaproject", "vbadata", "customui",
-                                              "webextension", "activex", "externallink")):
+                    if any(
+                        k in ln
+                        for k in (
+                            "vbaproject",
+                            "vbadata",
+                            "customui",
+                            "webextension",
+                            "activex",
+                            "externallink",
+                        )
+                    ):
                         return False, f"OOXML nhúng có {n}"
-                    if ln.startswith(("customxml/", "xl/customxml/")) and ln.endswith(".xml"):
-                        if _is_m0yv_customxml(n, zf.read(n)):
-                            return False, f"OOXML nhúng có payload m0yv ({n})"
-                ct_name = next((n for n in names if n.lower() == "[content_types].xml"), None)
+                    if (
+                        ln.startswith(("customxml/", "xl/customxml/"))
+                        and ln.endswith(".xml")
+                        and _is_m0yv_customxml(n, zf.read(n))
+                    ):
+                        return False, f"OOXML nhúng có payload m0yv ({n})"
+                ct_name = next(
+                    (n for n in names if n.lower() == "[content_types].xml"), None
+                )
                 if ct_name:
                     ct = zf.read(ct_name).lower()
                     if b"macroenabled" in ct or b"vbaproject" in ct:
@@ -957,8 +963,7 @@ def _classify_embedded_part(name: str, data: bytes) -> Tuple[bool, str]:
             return False, "ZIP nhúng hỏng"
     if data[:4] == b"%PDF":
         return False, "PDF nhúng"
-    if (data[:2] == b"BM" or data[:8] == b"\x89PNG\r\n\x1a\n"
-            or data[:2] == b"\xff\xd8"):
+    if data[:2] == b"BM" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"\xff\xd8":
         return True, "ảnh nhúng"
     return False, "part nhúng không nhận dạng"
 
@@ -966,17 +971,17 @@ def _classify_embedded_part(name: str, data: bytes) -> Tuple[bool, str]:
 @dataclass
 class Finding:
     path: str
-    kind: str            # macro | template | clean | broken | stub | encrypted | legacy
-    reasons: List[str] = field(default_factory=list)
+    kind: str
+    reasons: list[str] = field(default_factory=list)
     ext: str = ""
-    family: str = "word"          # word | excel
+    family: str = "word"
     main_part: str = "word/document.xml"
-    main_ct: Optional[str] = None
+    main_ct: str | None = None
     m0yv: bool = False
     legit_vba: bool = False
-    payload_parts: List[str] = field(default_factory=list)
-    customui_parts: List[str] = field(default_factory=list)
-    loader_names: List[str] = field(default_factory=list)
+    payload_parts: list[str] = field(default_factory=list)
+    customui_parts: list[str] = field(default_factory=list)
+    loader_names: list[str] = field(default_factory=list)
 
 
 def inspect(path: str) -> Finding:
@@ -986,35 +991,47 @@ def inspect(path: str) -> Finding:
             head = f.read(8)
     except OSError as e:
         return Finding(path, "broken", [f"không đọc được: {e}"], ext)
-
     if head.startswith(b"{\\rtf"):
         fam = "excel" if ext == ".xls" else "word"
         main = "xl/workbook.xml" if fam == "excel" else "word/document.xml"
         return Finding(path, "legacy", ["RTF"], ext, fam, main)
-
     if _is_ole(head):
         with open(hp(path), "rb") as f:
-            data = f.read(0x4000)
+            data = f.read(16384)
         if _ole_kind(data) == "encrypted":
             return Finding(path, "encrypted", ["OLE/CFB mã hoá bằng mật khẩu"], ext)
         if ext == ".xls":
-            return Finding(path, "legacy",
-                           [".xls nhị phân (OLE/CFB) -> convert qua Excel, macro bị disable"],
-                           ext, "excel", "xl/workbook.xml")
-        return Finding(path, "legacy",
-                       [".doc nhị phân (OLE/CFB) -> convert qua Word, macro bị disable"], ext)
-
+            return Finding(
+                path,
+                "legacy",
+                [".xls nhị phân (OLE/CFB) -> convert qua Excel, macro bị disable"],
+                ext,
+                "excel",
+                "xl/workbook.xml",
+            )
+        return Finding(
+            path,
+            "legacy",
+            [".doc nhị phân (OLE/CFB) -> convert qua Word, macro bị disable"],
+            ext,
+        )
     if head[:4] != b"PK\x03\x04":
         if ext == ".xls":
-            return Finding(path, "legacy",
-                           [".xls định dạng cũ (không phải OLE/OOXML) -> convert qua Excel, macro bị disable"],
-                           ext, "excel", "xl/workbook.xml")
+            return Finding(
+                path,
+                "legacy",
+                [
+                    ".xls định dạng cũ (không phải OLE/OOXML) -> convert qua Excel, macro bị disable"
+                ],
+                ext,
+                "excel",
+                "xl/workbook.xml",
+            )
         return Finding(path, "broken", ["không phải ZIP/OOXML"], ext)
-
     try:
         with zipfile.ZipFile(hp(path)) as zf:
             names = zf.namelist()
-            low_map = {}
+            low_map: dict[str, str] = {}
             for n in names:
                 low_map.setdefault(n.lower(), n)
             if "word/document.xml" in low_map:
@@ -1024,37 +1041,46 @@ def inspect(path: str) -> Finding:
                 family = "excel"
                 main_part = "xl/workbook.xml"
             else:
-                reasons = ["ZIP nhưng không có word/document.xml"]
+                stub_reasons = ["ZIP nhưng không có word/document.xml"]
                 if any(n.lower().startswith("drs/") for n in names):
-                    reasons = ["file rỗng: chỉ có part drs/ (Office down-rev drawing stub), "
-                               "không có word/document.xml — nội dung không tồn tại trong file"]
-                elif any(n.lower() in ("[content_types].xml", "_rels/.rels") for n in names):
-                    reasons = ["package không có main document part (file bị cắt/đóng gói sai)"]
-                return Finding(path, "stub", reasons, ext)
-
+                    stub_reasons = [
+                        "file rỗng: chỉ có part drs/ (Office down-rev drawing stub), không có word/document.xml — nội dung không tồn tại trong file"
+                    ]
+                elif any(
+                    n.lower() in ("[content_types].xml", "_rels/.rels") for n in names
+                ):
+                    stub_reasons = [
+                        "package không có main document part (file bị cắt/đóng gói sai)"
+                    ]
+                return Finding(path, "stub", stub_reasons, ext)
             ct_name = low_map.get("[content_types].xml")
             ct = zf.read(ct_name) if ct_name else b""
             main_ct = _main_part_ct(ct, main_part)
-            reasons: List[str] = []
+            reasons: list[str] = []
             kind = "clean"
             m0yv = False
             legit = False
-            payload_parts: List[str] = []
-            customui_parts: List[str] = []
-            loader_names: List[str] = []
+            payload_parts: list[str] = []
+            customui_parts: list[str] = []
+            loader_names: list[str] = []
 
             def add_reason(s: str) -> None:
                 if s not in reasons:
                     reasons.append(s)
 
-            vba_name = low_map.get("word/vbaproject.bin") or low_map.get("xl/vbaproject.bin")
+            vba_name = low_map.get("word/vbaproject.bin") or low_map.get(
+                "xl/vbaproject.bin"
+            )
             has_vba = bool(vba_name)
             if vba_name:
                 add_reason(f"có {vba_name}")
                 if _olefile is None:
                     return Finding(
-                        path, "broken",
-                        [f"có {vba_name} nhưng thiếu thư viện olefile (pip install olefile) — không phân tích được VBA"],
+                        path,
+                        "broken",
+                        [
+                            f"có {vba_name} nhưng thiếu thư viện olefile (pip install olefile) — không phân tích được VBA"
+                        ],
                         ext,
                     )
                 try:
@@ -1069,10 +1095,11 @@ def inspect(path: str) -> Finding:
                         add_reason("VBA bị chèn code m0yv (loader/khai báo độc hại)")
                     if legit:
                         add_reason("có VBA thật (module còn code sau khi bỏ m0yv)")
-
             for n in names:
                 low = n.lower()
-                if low.startswith(("customxml/", "xl/customxml/")) and low.endswith(".xml"):
+                if low.startswith(("customxml/", "xl/customxml/")) and low.endswith(
+                    ".xml"
+                ):
                     blob = zf.read(n)
                     if _is_m0yv_customxml(n, blob):
                         payload_parts.append(n)
@@ -1084,23 +1111,26 @@ def inspect(path: str) -> Finding:
                         customui_parts.append(n)
                         m0yv = True
                         add_reason(f"customUI m0yv: {n}")
-
             if family == "word":
                 genuine_docm = (
                     ext == ".docm"
                     and main_ct in MACRO_MAIN_CT
                     and has_vba
                     and legit
-                    and not m0yv
-                    and not payload_parts
-                    and not customui_parts
+                    and (not m0yv)
+                    and (not payload_parts)
+                    and (not customui_parts)
                 )
                 if genuine_docm:
                     kind = "clean"
-                    add_reason("docm có VBA thật, không thấy dấu hiệu m0yv — giữ nguyên")
+                    add_reason(
+                        "docm có VBA thật, không thấy dấu hiệu m0yv — giữ nguyên"
+                    )
                 else:
                     if main_ct in MACRO_MAIN_CT:
-                        add_reason(f"main part = {str(main_ct).rsplit('/', 1)[-1]} (docm)")
+                        add_reason(
+                            f"main part = {str(main_ct).rsplit('/', 1)[-1]} (docm)"
+                        )
                         kind = "macro"
                     if any(n.lower().startswith("customui/") for n in names):
                         add_reason("có customUI (ribbon callback onLoad)")
@@ -1115,32 +1145,41 @@ def inspect(path: str) -> Finding:
                     if kind == "clean" and ext != WORD_EXT_OUT:
                         kind = "template"
                         add_reason(f"đuôi {ext} -> cần .docx")
-                    if kind != "clean" and not reasons:
+                    if kind != "clean" and (not reasons):
                         add_reason("cần chuẩn hoá sang docx")
-            else:
-                # Excel (.xlsm / .xls thực chất là OOXML)
-                if ext == ".xls":
-                    if m0yv or payload_parts or customui_parts:
-                        kind = "macro"
-                        add_reason("xls thực chất là OOXML có dấu hiệu m0yv — cần xử lý")
-                    elif main_ct == CT_XLSM or has_vba:
-                        kind = "macro"
-                        add_reason("xls thực chất là OOXML macro-enabled — dựng lại an toàn")
-                    else:
-                        kind = "template"
-                        add_reason("xls thực chất là package OOXML (xlsx) — đổi đuôi .xlsx")
-                elif m0yv or payload_parts or customui_parts:
+            elif ext == ".xls":
+                if m0yv or payload_parts or customui_parts:
                     kind = "macro"
-                    add_reason("cần xử lý m0yv")
+                    add_reason("xls thực chất là OOXML có dấu hiệu m0yv — cần xử lý")
                 elif main_ct == CT_XLSM or has_vba:
-                    kind = "clean"
-                    add_reason("xlsm không có dấu hiệu m0yv — giữ nguyên")
+                    kind = "macro"
+                    add_reason(
+                        "xls thực chất là OOXML macro-enabled — dựng lại an toàn"
+                    )
                 else:
-                    kind = "clean"
-
+                    kind = "template"
+                    add_reason("xls thực chất là package OOXML (xlsx) — đổi đuôi .xlsx")
+            elif m0yv or payload_parts or customui_parts:
+                kind = "macro"
+                add_reason("cần xử lý m0yv")
+            elif main_ct == CT_XLSM or has_vba:
+                kind = "clean"
+                add_reason("xlsm không có dấu hiệu m0yv — giữ nguyên")
+            else:
+                kind = "clean"
             return Finding(
-                path, kind, reasons, ext, family, main_part, main_ct,
-                m0yv, legit, payload_parts, customui_parts, loader_names,
+                path,
+                kind,
+                reasons,
+                ext,
+                family,
+                main_part,
+                main_ct,
+                m0yv,
+                legit,
+                payload_parts,
+                customui_parts,
+                loader_names,
             )
     except zipfile.BadZipFile as e:
         return Finding(path, "broken", [f"zip hỏng: {e}"], ext)
@@ -1150,28 +1189,28 @@ def inspect(path: str) -> Finding:
 
 @dataclass
 class BuildStats:
-    dropped: List[str] = field(default_factory=list)
-    patched: List[str] = field(default_factory=list)
-    warnings: List[str] = field(default_factory=list)
+    dropped: list[str] = field(default_factory=list)
+    patched: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 def _fix_content_types(
     ct_xml: bytes,
     dropped_low: set,
     stats: BuildStats,
-    existing_low: Optional[set] = None,
+    existing_low: set | None = None,
     *,
-    family: str = "word",
+    _family: str = "word",
     main_part: str = "word/document.xml",
     keep_vba: bool = False,
     target_main_ct: str = CT_DOCX,
-    vba_part: Optional[str] = None,
+    vba_part: str | None = None,
 ) -> bytes:
     ET.register_namespace("", CT_NS)
     try:
-        root = ET.fromstring(ct_xml)
-    except ET.ParseError as e:
-        raise ValueError(f"[Content_Types].xml hỏng: {e}")
+        root = safe_fromstring(ct_xml)
+    except (ET.ParseError, DefusedXmlException) as e:
+        raise ValueError(f"[Content_Types].xml hỏng: {e}") from e
     main_low = main_part.lstrip("/").lower()
     vba_low = (vba_part or "").lstrip("/").lower()
     main_found = False
@@ -1201,11 +1240,14 @@ def _fix_content_types(
                         f"ContentType {part}: {ctype.rsplit('/', 1)[-1]} -> {target_main_ct.rsplit('/', 1)[-1]}"
                     )
                 continue
-            if keep_vba and vba_low and lowpart == vba_low:
-                if ctype == "application/vnd.ms-office.vbaProject":
-                    vba_override = True
-            # Override trỏ tới part không tồn tại (file bị gỡ dở) -> bỏ
-            if existing_low is not None and lowpart and lowpart not in existing_low:
+            if (
+                keep_vba
+                and vba_low
+                and (lowpart == vba_low)
+                and ctype == "application/vnd.ms-office.vbaProject"
+            ):
+                vba_override = True
+            if existing_low is not None and lowpart and (lowpart not in existing_low):
                 root.remove(el)
                 stats.dropped.append(f"Override {part} (part không tồn tại)")
         elif tag == "Default":
@@ -1224,11 +1266,14 @@ def _fix_content_types(
             {"PartName": "/" + main_part, "ContentType": target_main_ct},
         )
         stats.warnings.append(f"không thấy Override main part ({main_part}), chèn mới")
-    if keep_vba and vba_low and not vba_default and not vba_override:
+    if keep_vba and vba_low and (not vba_default) and (not vba_override):
         ET.SubElement(
             root,
             f"{{{CT_NS}}}Override",
-            {"PartName": "/" + vba_part.lstrip("/"), "ContentType": "application/vnd.ms-office.vbaProject"},
+            {
+                "PartName": "/" + (vba_part or "").lstrip("/"),
+                "ContentType": "application/vnd.ms-office.vbaProject",
+            },
         )
         stats.patched.append("thêm Override vbaProject")
     body = ET.tostring(root, encoding="utf-8", xml_declaration=False)
@@ -1236,19 +1281,23 @@ def _fix_content_types(
 
 
 def _rels_base_dir(rels_name: str) -> str:
-    """'word/_rels/document.xml.rels' -> 'word';  '_rels/.rels' -> ''"""
     d = rels_name.replace("\\", "/")
     d = d.rsplit("/", 2)[0] if "/_rels/" in d else ""
     return d.strip("/")
 
 
-def _fix_rels(rels_xml: bytes, rels_name: str, dropped_targets_low: set, stats: BuildStats,
-              existing_low: Optional[set] = None,
-              drop_rel_types: Tuple[str, ...] = DROP_REL_TYPES) -> bytes:
+def _fix_rels(
+    rels_xml: bytes,
+    rels_name: str,
+    dropped_targets_low: set,
+    stats: BuildStats,
+    existing_low: set | None = None,
+    drop_rel_types: tuple[str, ...] = DROP_REL_TYPES,
+) -> bytes:
     import posixpath
 
     ET.register_namespace("", REL_NS)
-    root = ET.fromstring(rels_xml)
+    root = safe_fromstring(rels_xml)
     base = _rels_base_dir(rels_name)
     removed = []
     dangling_dropped = 0
@@ -1258,23 +1307,31 @@ def _fix_rels(rels_xml: bytes, rels_name: str, dropped_targets_low: set, stats: 
         tlow = target.lower()
         resolved = tlow
         if rel.get("TargetMode") != "External" and tlow:
-            resolved = posixpath.normpath(posixpath.join(base, tlow)).lower().lstrip("/")
+            resolved = (
+                posixpath.normpath(posixpath.join(base, tlow)).lower().lstrip("/")
+            )
         bean = any(t in rtype for t in drop_rel_types) if drop_rel_types else False
         gone = resolved in dropped_targets_low or tlow in dropped_targets_low
         dangling = False
-        if existing_low is not None and rel.get("TargetMode") != "External" and resolved:
+        if (
+            existing_low is not None
+            and rel.get("TargetMode") != "External"
+            and resolved
+        ):
             cands = {resolved, tlow, unquote(resolved), unquote(tlow)}
             cands = {c.lstrip("/") for c in cands if c}
-            dangling = not (cands & existing_low)
+            dangling = not cands & existing_low
         if bean or gone or dangling:
             root.remove(rel)
             kind = rel.get("Type", "").rsplit("/", 1)[-1]
-            if dangling and not bean and not gone:
-                stats.dropped.append(f"rel {rel.get('Id')} ({kind}) -> {target} (part không tồn tại)")
+            if dangling and (not bean) and (not gone):
+                stats.dropped.append(
+                    f"rel {rel.get('Id')} ({kind}) -> {target} (part không tồn tại)"
+                )
                 dangling_dropped += 1
             else:
                 removed.append((rel.get("Id"), kind, target))
-    if not removed and not dangling_dropped:
+    if not removed and (not dangling_dropped):
         return rels_xml
     for rid, kind, target in removed:
         stats.dropped.append(f"rel {rid} ({kind}) -> {target}")
@@ -1284,7 +1341,7 @@ def _fix_rels(rels_xml: bytes, rels_name: str, dropped_targets_low: set, stats: 
 
 def _strip_attached_template(part: str, data: bytes, stats: BuildStats) -> bytes:
     if part == "word/settings.xml":
-        new = re.sub(rb"<w:attachedTemplate\b[^>]*/>", b"", data)
+        new = re.sub(b"<w:attachedTemplate\\b[^>]*/>", b"", data)
         if new != data:
             stats.dropped.append("settings.xml: w:attachedTemplate")
         return new
@@ -1292,9 +1349,13 @@ def _strip_attached_template(part: str, data: bytes, stats: BuildStats) -> bytes
 
 
 def _clean_document_markup(part: str, data: bytes, stats: BuildStats) -> bytes:
-    if part in ("word/document.xml", "word/document2.xml") or re.match(r"word/(header|footer)\d*\.xml$", part):
+    if part in ("word/document.xml", "word/document2.xml") or re.match(
+        "word/(header|footer)\\d*\\.xml$", part
+    ):
         if RE_DDE_FIELD.search(data):
-            stats.warnings.append(f"{part}: có field DDE/INCLUDETEXT (giữ nguyên nội dung, chỉ cảnh báo)")
+            stats.warnings.append(
+                f"{part}: có field DDE/INCLUDETEXT (giữ nguyên nội dung, chỉ cảnh báo)"
+            )
         if RE_ALTCHUNK in data:
             stats.warnings.append(f"{part}: có w:altChunk (kiểm tra thủ công)")
     return data
@@ -1309,17 +1370,15 @@ def build_clean_package(
     keep_macros: bool = False,
     payload_parts: Iterable[str] = (),
     customui_parts: Iterable[str] = (),
-    clean_vba_bytes: Optional[bytes] = None,
-    vba_part_name: Optional[str] = None,
+    clean_vba_bytes: bytes | None = None,
+    vba_part_name: str | None = None,
 ) -> bytes:
     zin = zipfile.ZipFile(io.BytesIO(src_bytes))
     infos = zin.infolist()
     names = [i.filename for i in infos]
-    low_map = {}
+    low_map: dict[str, str] = {}
     for n in names:
         low_map.setdefault(n.lower(), n)
-
-    # part nhúng giữ lại để không phá tham chiếu inline; chỉ cảnh báo loại lạ
     for n in names:
         low = n.lower()
         if low.startswith("word/embeddings/"):
@@ -1332,12 +1391,9 @@ def build_clean_package(
             stats.warnings.append(
                 f"có part nhúng {n} (ActiveX) — giữ nguyên, cần kiểm tra thủ công"
             )
-
     drop: set = set()
     replacements: dict = {}
-
     if keep_macros:
-        # chỉ bỏ đúng phần m0yv (payload customXml + customUI m0yv), giữ VBA thật
         wanted_drop = {n.lower() for n in list(payload_parts) + list(customui_parts)}
         for n in names:
             if n.lower() in wanted_drop:
@@ -1348,13 +1404,11 @@ def build_clean_package(
             if actual:
                 replacements[actual.lower()] = clean_vba_bytes
     else:
-        # gỡ toàn bộ phần thực thi
         for n in names:
             low = n.lower()
             if low.startswith(DROP_PART_PREFIX):
                 drop.add(n)
                 stats.dropped.append(f"part {n}")
-        # customXml blob m0yv (chỉ nhận dạng đúng mẫu payload, không xoá customXml hợp lệ)
         payload_low = {n.lower() for n in payload_parts}
         for n in names:
             low = n.lower()
@@ -1365,8 +1419,6 @@ def build_clean_package(
                 if low in payload_low or _is_m0yv_customxml(n, blob):
                     drop.add(n)
                     stats.dropped.append(f"part {n} (m0yv payload, {len(blob)} B)")
-
-    # rels tương ứng của part bị bỏ
     drop_low_now = {d.lower() for d in drop}
     for n in names:
         if not n.lower().endswith(".rels"):
@@ -1378,7 +1430,6 @@ def build_clean_package(
         if base in drop_low_now:
             drop.add(n)
             stats.dropped.append(f"part {n}")
-
     out = io.BytesIO()
     kept_low = {n.lower() for n in names if n not in drop}
     dropped_low_parts = {d.lstrip("/").lower() for d in drop}
@@ -1398,28 +1449,34 @@ def build_clean_package(
             if name in drop:
                 continue
             low = name.lower()
-            if low in replacements:
-                data = replacements[low]
-            else:
-                data = zin.read(name)
+            data = replacements[low] if low in replacements else zin.read(name)
             if low == "[content_types].xml":
                 data = _fix_content_types(
-                    data, dropped_low_parts, stats, kept_low,
-                    family=family, main_part=main_part,
-                    keep_vba=keep_macros, target_main_ct=target_main_ct,
+                    data,
+                    dropped_low_parts,
+                    stats,
+                    kept_low,
+                    _family=family,
+                    main_part=main_part,
+                    keep_vba=keep_macros,
+                    target_main_ct=target_main_ct,
                     vba_part=vba_kept,
                 )
             elif low.endswith(".rels"):
                 data = _fix_rels(
-                    data, name, dropped_low_parts, stats, kept_low,
+                    data,
+                    name,
+                    dropped_low_parts,
+                    stats,
+                    kept_low,
                     drop_rel_types=() if keep_macros else DROP_REL_TYPES,
                 )
-            elif low == "word/settings.xml" and not keep_macros:
+            elif low == "word/settings.xml" and (not keep_macros):
                 data = _strip_attached_template(name, data, stats)
             data = _clean_document_markup(name, data, stats)
             zi = zipfile.ZipInfo(name, date_time=info.date_time)
             zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = info.external_attr or 0o600 << 16
+            zi.external_attr = info.external_attr or 384 << 16
             zout.writestr(zi, data)
     return out.getvalue()
 
@@ -1427,12 +1484,12 @@ def build_clean_package(
 def validate_package_data(
     data: bytes,
     *,
-    family: str = "word",
+    _family: str = "word",
     main_part: str = "word/document.xml",
-    expected_main_ct: Optional[str] = None,
+    expected_main_ct: str | None = None,
     keep_vba: bool = False,
-) -> Tuple[bool, List[str]]:
-    problems: List[str] = []
+) -> tuple[bool, list[str]]:
+    problems: list[str] = []
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             bad = zf.testzip()
@@ -1445,10 +1502,12 @@ def validate_package_data(
             for n in names:
                 if n.lower().endswith((".xml", ".rels")):
                     try:
-                        ET.fromstring(zf.read(n))
-                    except ET.ParseError as e:
+                        safe_fromstring(zf.read(n))
+                    except (ET.ParseError, DefusedXmlException) as e:
                         problems.append(f"XML hỏng {n}: {e}")
-            ct_name = next((n for n in names if n.lower() == "[content_types].xml"), None)
+            ct_name = next(
+                (n for n in names if n.lower() == "[content_types].xml"), None
+            )
             if ct_name is None:
                 problems.append("thiếu [Content_Types].xml")
             elif expected_main_ct is not None:
@@ -1457,7 +1516,11 @@ def validate_package_data(
                     problems.append(f"main content type = {ct}")
             if keep_vba:
                 vba_name = next(
-                    (n for n in names if n.lower() in ("word/vbaproject.bin", "xl/vbaproject.bin")),
+                    (
+                        n
+                        for n in names
+                        if n.lower() in ("word/vbaproject.bin", "xl/vbaproject.bin")
+                    ),
                     None,
                 )
                 if not vba_name:
@@ -1465,23 +1528,27 @@ def validate_package_data(
                 else:
                     vinfo = _analyze_vba_project(zf.read(vba_name))
                     if not vinfo.get("ok"):
-                        problems.append("vbaProject.bin không đọc được: %s" % vinfo.get("error"))
+                        problems.append(
+                            "vbaProject.bin không đọc được: %s" % vinfo.get("error")
+                        )
                     elif vinfo.get("m0yv"):
                         problems.append("VBA vẫn còn code m0yv")
-            else:
-                if any(n.lower().startswith(DROP_PART_PREFIX) for n in names):
-                    problems.append("vẫn còn part thực thi")
+            elif any(n.lower().startswith(DROP_PART_PREFIX) for n in names):
+                problems.append("vẫn còn part thực thi")
             for n in names:
                 low_n = n.lower()
-                if low_n.startswith(("customxml/", "xl/customxml/")) and low_n.endswith(".xml"):
-                    if _is_m0yv_customxml(n, zf.read(n)):
-                        problems.append(f"vẫn còn payload m0yv: {n}")
+                if (
+                    low_n.startswith(("customxml/", "xl/customxml/"))
+                    and low_n.endswith(".xml")
+                    and _is_m0yv_customxml(n, zf.read(n))
+                ):
+                    problems.append(f"vẫn còn payload m0yv: {n}")
     except (zipfile.BadZipFile, OSError) as e:
         problems.append(f"không mở lại được: {e}")
-    return (not problems), problems
+    return not problems, problems
 
 
-def validate_package(path: str) -> Tuple[bool, List[str]]:
+def validate_package(path: str) -> tuple[bool, list[str]]:
     try:
         with open(hp(path), "rb") as f:
             data = f.read()
@@ -1499,16 +1566,14 @@ def validate_package(path: str) -> Tuple[bool, List[str]]:
         pass
     expected = CT_DOCX if family == "word" else CT_XLSX
     return validate_package_data(
-        data, family=family, main_part=main_part, expected_main_ct=expected, keep_vba=False
+        data,
+        _family=family,
+        main_part=main_part,
+        expected_main_ct=expected,
+        keep_vba=False,
     )
 
 
-# --------------------------------------------------------------------------- #
-# convert .doc/.xls nhị phân (macro bị disable tuyệt đối)
-#   - COM trực tiếp bằng ctypes (Word/Excel nếu có; TextMaker/PlanMaker của
-#     SoftMaker nếu có) — không cần PowerShell/pywin32, chạy được trong WinPE.
-#   - Fallback thuần Python khi không có Office: doc2docx (.doc) và xlrd+openpyxl (.xls).
-# --------------------------------------------------------------------------- #
 _COM_VT_I4 = 3
 _COM_VT_R8 = 5
 _COM_VT_BSTR = 8
@@ -1521,7 +1586,7 @@ _COM_DISPATCH_PROPERTYPUT = 4
 _COM_DISPID_PROPERTYPUT = -3
 _COM_CLSCTX_LOCAL_SERVER = 4
 _COM_COINIT_APARTMENTTHREADED = 2
-_COM_RETRY_HRS = (0x80010001, 0x8001010A, 0x8001010B)  # rejected / retry later
+_COM_RETRY_HRS = (2147549185, 2147549450, 2147549451)
 _COM_API = None
 _COM_API_LOCK = threading.Lock()
 _COM_CONVERT_LOCK = threading.Lock()
@@ -1529,7 +1594,7 @@ _COM_CONVERT_LOCK = threading.Lock()
 
 class _ComError(Exception):
     def __init__(self, what: str, hr: int):
-        super().__init__("%s (HRESULT %#010x)" % (what, hr & 0xFFFFFFFF))
+        super().__init__("%s (HRESULT %#010x)" % (what, hr & 4294967295))
         self.hr = hr
 
 
@@ -1575,7 +1640,9 @@ class _ComDispParams(ctypes.Structure):
     ]
 
 
-_COM_IID_IDISPATCH = _ComGuid(0x00020400, 0, 0, (ctypes.c_ubyte * 8)(0xC0, 0, 0, 0, 0, 0, 0, 0x46))
+_COM_IID_IDISPATCH = _ComGuid(
+    132096, 0, 0, (ctypes.c_ubyte * 8)(192, 0, 0, 0, 0, 0, 0, 70)
+)
 _COM_IID_NULL = _ComGuid()
 
 
@@ -1612,8 +1679,11 @@ def _com_api():
                 ole32.CLSIDFromProgID.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
                 ole32.CLSIDFromProgID.restype = ctypes.c_int32
                 ole32.CoCreateInstance.argtypes = [
-                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
-                    ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
                 ]
                 ole32.CoCreateInstance.restype = ctypes.c_int32
                 oleaut32.SysAllocString.argtypes = [ctypes.c_wchar_p]
@@ -1637,29 +1707,48 @@ def _com_create(ole32, progid: str) -> _ComPtr:
         raise _ComError("không tìm thấy COM %s" % progid, hr)
     out = ctypes.c_void_p()
     hr = ole32.CoCreateInstance(
-        ctypes.byref(clsid), None, _COM_CLSCTX_LOCAL_SERVER,
-        ctypes.byref(_COM_IID_IDISPATCH), ctypes.byref(out),
+        ctypes.byref(clsid),
+        None,
+        _COM_CLSCTX_LOCAL_SERVER,
+        ctypes.byref(_COM_IID_IDISPATCH),
+        ctypes.byref(out),
     )
     if hr < 0 or not out.value:
         raise _ComError("không khởi tạo được COM %s" % progid, hr)
     return _ComPtr(out.value)
 
 
-def _com_invoke(ptr: int, name: str, flags: int, *args, want_result: bool = False,
-                prop_put: bool = False):
+def _com_invoke(
+    ptr: int,
+    name: str,
+    flags: int,
+    *args,
+    want_result: bool = False,
+    prop_put: bool = False,
+) -> Any:
     oleaut32 = _com_api()[1]
     fn_id = _com_fn(
-        ptr, 5, ctypes.c_int32,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
-        ctypes.c_uint32, ctypes.c_void_p,
+        ptr,
+        5,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
     )
     names = (ctypes.c_wchar_p * 1)(name)
     dispid = ctypes.c_int32()
-    hr = fn_id(ptr, ctypes.byref(_COM_IID_NULL), ctypes.cast(names, ctypes.c_void_p),
-               1, 0, ctypes.byref(dispid))
+    hr = fn_id(
+        ptr,
+        ctypes.byref(_COM_IID_NULL),
+        ctypes.cast(names, ctypes.c_void_p),
+        1,
+        0,
+        ctypes.byref(dispid),
+    )
     if hr < 0:
         raise _ComError("GetIDsOfNames(%s)" % name, hr)
-
     keep = []
     n = len(args)
     arr = (_ComVariant * (n if n else 1))()
@@ -1684,11 +1773,10 @@ def _com_invoke(ptr: int, name: str, flags: int, *args, want_result: bool = Fals
             var.val.pdispVal = value.ptr
         elif value is None:
             var.vt = _COM_VT_ERROR
-            var.val.lVal = -2147352572  # DISP_E_PARAMNOTFOUND
+            var.val.lVal = -2147352572
         else:
             raise TypeError("unsupported variant %r" % (type(value),))
         arr[n - 1 - i] = var
-
     params = _ComDispParams()
     params.rgvarg = ctypes.cast(arr, ctypes.c_void_p) if n else None
     params.cArgs = n
@@ -1696,21 +1784,34 @@ def _com_invoke(ptr: int, name: str, flags: int, *args, want_result: bool = Fals
     if prop_put and n == 1:
         params.rgdispidNamedArgs = ctypes.cast(named, ctypes.c_void_p)
         params.cNamedArgs = 1
-
     fn_inv = _com_fn(
-        ptr, 6, ctypes.c_int32,
-        ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint16,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ptr,
+        6,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint16,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
     )
     result = _ComVariant()
     try:
         for _attempt in range(20):
             hr = fn_inv(
-                ptr, dispid.value, ctypes.byref(_COM_IID_NULL), 0, flags,
+                ptr,
+                dispid.value,
+                ctypes.byref(_COM_IID_NULL),
+                0,
+                flags,
                 ctypes.byref(params),
-                ctypes.byref(result) if want_result else None, None, None,
+                ctypes.byref(result) if want_result else None,
+                None,
+                None,
             )
-            if (hr & 0xFFFFFFFF) not in _COM_RETRY_HRS:
+            if hr & 4294967295 not in _COM_RETRY_HRS:
                 break
             time.sleep(0.05)
     finally:
@@ -1736,19 +1837,21 @@ def _com_invoke(ptr: int, name: str, flags: int, *args, want_result: bool = Fals
     return result
 
 
-def _com_get(obj: _ComPtr, name: str):
+def _com_get(obj: Any, name: str) -> Any:
     return _com_invoke(obj.ptr, name, _COM_DISPATCH_PROPERTYGET, want_result=True)
 
 
-def _com_put(obj: _ComPtr, name: str, value) -> None:
+def _com_put(obj: Any, name: str, value) -> None:
     _com_invoke(obj.ptr, name, _COM_DISPATCH_PROPERTYPUT, value, prop_put=True)
 
 
-def _com_method(obj: _ComPtr, name: str, *args, want_result: bool = False):
-    return _com_invoke(obj.ptr, name, _COM_DISPATCH_METHOD, *args, want_result=want_result)
+def _com_method(obj: Any, name: str, *args, want_result: bool = False) -> Any:
+    return _com_invoke(
+        obj.ptr, name, _COM_DISPATCH_METHOD, *args, want_result=want_result
+    )
 
 
-def _process_pids(exe_name: str) -> set:
+def _process_pids(exe_name: str) -> set[int]:
     if os.name != "nt":
         return set()
     try:
@@ -1776,7 +1879,7 @@ def _process_pids(exe_name: str) -> set:
         k32.Process32NextW.restype = ctypes.c_int
         k32.CloseHandle.argtypes = [ctypes.c_void_p]
         k32.CloseHandle.restype = ctypes.c_int
-        snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+        snap = k32.CreateToolhelp32Snapshot(2, 0)
         invalid = ctypes.c_void_p(-1).value
         if not snap or snap == invalid:
             return set()
@@ -1789,7 +1892,7 @@ def _process_pids(exe_name: str) -> set:
             ok = k32.Process32FirstW(snap, ctypes.byref(pe))
             while ok:
                 ename = pe.szExeFile.lower()
-                match = ename.startswith(exe_low) if prefix else (ename == exe_low)
+                match = ename.startswith(exe_low) if prefix else ename == exe_low
                 if match:
                     out.add(int(pe.th32ProcessID))
                 ok = k32.Process32NextW(snap, ctypes.byref(pe))
@@ -1800,7 +1903,7 @@ def _process_pids(exe_name: str) -> set:
         return set()
 
 
-def _winword_pids() -> set:
+def _winword_pids() -> set[int]:
     return _process_pids("winword.exe")
 
 
@@ -1813,7 +1916,7 @@ def _terminate_pid(pid: int) -> bool:
         k32.TerminateProcess.restype = ctypes.c_int
         k32.CloseHandle.argtypes = [ctypes.c_void_p]
         k32.CloseHandle.restype = ctypes.c_int
-        h = k32.OpenProcess(0x0001, False, int(pid))
+        h = k32.OpenProcess(1, False, int(pid))
         if h:
             try:
                 k32.TerminateProcess(h, 1)
@@ -1825,17 +1928,19 @@ def _terminate_pid(pid: int) -> bool:
     return False
 
 
-def _word_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
+def _word_convert_core(src: str, dst: str, state: dict) -> tuple[bool, str]:
     ole32, _oleaut32 = _com_api()
     hr_init = ole32.CoInitializeEx(None, _COM_COINIT_APARTMENTTHREADED)
     if hr_init < 0:
-        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 0xFFFFFFFF)
-    app = docs = doc = None
+        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 4294967295)
+    app: Any = None
+    docs: Any = None
+    doc: Any = None
     try:
         app = _com_create(ole32, "Word.Application")
         _com_put(app, "Visible", False)
         _com_put(app, "DisplayAlerts", 0)
-        _com_put(app, "AutomationSecurity", 3)  # msoAutomationSecurityForceDisable
+        _com_put(app, "AutomationSecurity", 3)
         docs = _com_get(app, "Documents")
         doc = _com_method(docs, "Open", src, False, True, want_result=True)
         try:
@@ -1844,16 +1949,19 @@ def _word_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
                 hwnd = _com_get(aw, "Hwnd")
                 if isinstance(hwnd, int) and hwnd:
                     pid = ctypes.c_uint32(0)
-                    ctypes.windll.user32.GetWindowThreadProcessId(
+                    u32 = ctypes.windll.user32
+                    u32.GetWindowThreadProcessId(
                         ctypes.c_void_p(hwnd), ctypes.byref(pid)
                     )
-                    if pid.value and int(pid.value) not in state.get("existing_pids", set()):
+                    if pid.value and int(pid.value) not in state.get(
+                        "existing_pids", set()
+                    ):
                         state["pid"] = int(pid.value)
             finally:
                 aw.release()
         except Exception:
             pass
-        _com_method(doc, "SaveAs2", dst, 16)  # wdFormatXMLDocument -> .docx
+        _com_method(doc, "SaveAs2", dst, 16)
         _com_method(doc, "Close", 0)
         doc.release()
         doc = None
@@ -1886,32 +1994,34 @@ def _word_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
             pass
 
 
-def _excel_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
+def _excel_convert_core(src: str, dst: str, state: dict) -> tuple[bool, str]:
     ole32, _oleaut32 = _com_api()
     hr_init = ole32.CoInitializeEx(None, _COM_COINIT_APARTMENTTHREADED)
     if hr_init < 0:
-        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 0xFFFFFFFF)
-    app = wbs = wb = None
+        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 4294967295)
+    app: Any = None
+    wbs: Any = None
+    wb: Any = None
     try:
         app = _com_create(ole32, "Excel.Application")
         _com_put(app, "Visible", False)
         _com_put(app, "DisplayAlerts", False)
-        _com_put(app, "AutomationSecurity", 3)  # msoAutomationSecurityForceDisable
+        _com_put(app, "AutomationSecurity", 3)
         try:
             hwnd = _com_get(app, "Hwnd")
             if isinstance(hwnd, int) and hwnd:
                 pid = ctypes.c_uint32(0)
-                ctypes.windll.user32.GetWindowThreadProcessId(
-                    ctypes.c_void_p(hwnd), ctypes.byref(pid)
-                )
-                if pid.value and int(pid.value) not in state.get("existing_pids", set()):
+                u32 = ctypes.windll.user32
+                u32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+                if pid.value and int(pid.value) not in state.get(
+                    "existing_pids", set()
+                ):
                     state["pid"] = int(pid.value)
         except Exception:
             pass
         wbs = _com_get(app, "Workbooks")
-        # Filename, UpdateLinks=0, ReadOnly=True
         wb = _com_method(wbs, "Open", src, 0, True, want_result=True)
-        _com_method(wb, "SaveAs", dst, 51)  # xlOpenXMLWorkbook -> .xlsx
+        _com_method(wb, "SaveAs", dst, 51)
         _com_method(wb, "Close", False)
         wb.release()
         wb = None
@@ -1944,8 +2054,9 @@ def _excel_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
             pass
 
 
-def _office_convert_exec_locked(core, src: str, dst: str, timeout: int,
-                                exe_name: str, label: str) -> Tuple[bool, str]:
+def _office_convert_exec_locked(
+    core, src: str, dst: str, timeout: int, exe_name: str, label: str
+) -> tuple[bool, str]:
     result = {}
     before = _process_pids(exe_name)
     state = {"existing_pids": set(before)}
@@ -1954,7 +2065,7 @@ def _office_convert_exec_locked(core, src: str, dst: str, timeout: int,
         try:
             result["ok"], result["err"] = core(src, dst, state)
         except Exception as e:
-            result["ok"], result["err"] = False, "%s: %s" % (type(e).__name__, e)
+            result["ok"], result["err"] = (False, "%s: %s" % (type(e).__name__, e))
 
     th = threading.Thread(target=worker, name="%s-convert" % label.lower(), daemon=True)
     th.start()
@@ -1962,19 +2073,17 @@ def _office_convert_exec_locked(core, src: str, dst: str, timeout: int,
     if th.is_alive():
         killed = False
         pid = state.get("pid")
-        if pid:
+        if isinstance(pid, int) and pid:
             killed = _terminate_pid(pid)
         if not killed:
-            for p in (_process_pids(exe_name) - before):
-                _terminate_pid(p)
+            for proc_id in _process_pids(exe_name) - before:
+                _terminate_pid(proc_id)
         th.join(2.0)
         return False, "%s quá thời gian chờ (%d giây)" % (label, timeout)
     return bool(result.get("ok")), result.get("err", "lỗi không rõ")
 
 
 class _ComConvertGate:
-    """Tuần tự hóa convert COM cả trong tiến trình lẫn giữa các tiến trình."""
-
     _MUTEX_NAME = "Local\\OfficeMacroRepair_COM_Convert"
 
     def __enter__(self):
@@ -1983,7 +2092,11 @@ class _ComConvertGate:
         if os.name == "nt":
             try:
                 k32 = ctypes.windll.kernel32
-                k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+                k32.CreateMutexW.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_wchar_p,
+                ]
                 k32.CreateMutexW.restype = ctypes.c_void_p
                 k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
                 k32.WaitForSingleObject.restype = ctypes.c_uint32
@@ -1993,8 +2106,8 @@ class _ComConvertGate:
                 k32.CloseHandle.restype = ctypes.c_int
                 h = k32.CreateMutexW(None, False, self._MUTEX_NAME)
                 if h:
-                    rc = k32.WaitForSingleObject(h, 0xFFFFFFFF)
-                    if rc in (0, 0x80):  # WAIT_OBJECT_0 / WAIT_ABANDONED
+                    rc = k32.WaitForSingleObject(h, 4294967295)
+                    if rc in (0, 128):
                         self._h = h
                     else:
                         k32.CloseHandle(h)
@@ -2015,29 +2128,33 @@ class _ComConvertGate:
         return False
 
 
-def _office_convert_exec(core, src: str, dst: str, timeout: int,
-                         exe_name: str, label: str) -> Tuple[bool, str]:
-    # COM (Word/Excel/TextMaker/PlanMaker) dùng chung server/process theo user:
-    # tuần tự hóa để theo dõi/kết thúc đúng tiến trình và không đụng tài liệu của nhau.
+def _office_convert_exec(
+    core, src: str, dst: str, timeout: int, exe_name: str, label: str
+) -> tuple[bool, str]:
     with _ComConvertGate():
         return _office_convert_exec_locked(core, src, dst, timeout, exe_name, label)
 
 
-def _word_convert_exec(src: str, dst: str, timeout: int) -> Tuple[bool, str]:
-    return _office_convert_exec(_word_convert_core, src, dst, timeout, "winword.exe", "Word")
+def _word_convert_exec(src: str, dst: str, timeout: int) -> tuple[bool, str]:
+    return _office_convert_exec(
+        _word_convert_core, src, dst, timeout, "winword.exe", "Word"
+    )
 
 
-def _excel_convert_exec(src: str, dst: str, timeout: int) -> Tuple[bool, str]:
-    return _office_convert_exec(_excel_convert_core, src, dst, timeout, "excel.exe", "Excel")
+def _excel_convert_exec(src: str, dst: str, timeout: int) -> tuple[bool, str]:
+    return _office_convert_exec(
+        _excel_convert_core, src, dst, timeout, "excel.exe", "Excel"
+    )
 
 
 def _office_path_ok(path: str) -> bool:
     ap = os.path.abspath(path)
-    return len(ap) < 240 and not ap.startswith("\\\\?\\")
+    return len(ap) < 240 and (not ap.startswith("\\\\?\\"))
 
 
-def _office_convert_staged(src: str, dst: str, timeout: int, runner,
-                           out_suffix: str) -> Tuple[bool, str]:
+def _office_convert_staged(
+    src: str, dst: str, timeout: int, runner, out_suffix: str
+) -> tuple[bool, str]:
     stage_dir = None
     try:
         src_abs = os.path.abspath(src)
@@ -2047,12 +2164,19 @@ def _office_convert_staged(src: str, dst: str, timeout: int, runner,
         use_src = src_abs
         use_dst = dst_abs
         if not src_ok or not dst_ok:
-            # Word/Excel COM không nhận path \\?\ hay quá MAX_PATH: chuyển qua path ngắn
             stage_dir = tempfile.mkdtemp(prefix="docr_o_")
             if not src_ok:
                 ext = os.path.splitext(src_abs)[1].lower()
-                if ext not in (".doc", ".docx", ".docm", ".rtf",
-                               ".xls", ".xlsx", ".xlsm", ".xlsb"):
+                if ext not in (
+                    ".doc",
+                    ".docx",
+                    ".docm",
+                    ".rtf",
+                    ".xls",
+                    ".xlsx",
+                    ".xlsm",
+                    ".xlsb",
+                ):
                     ext = ".doc" if out_suffix == ".docx" else ".xls"
                 use_src = os.path.join(stage_dir, "in" + ext)
                 shutil.copy2(hp(src_abs), use_src)
@@ -2092,8 +2216,7 @@ def _progid_available(progid: str) -> bool:
         return False
 
 
-def _app_root(app: _ComPtr):
-    """Trả (root, extra_ref): TextMaker/PlanMaker có thể bọc Application trong property Application."""
+def _app_root(app: _ComPtr) -> tuple[Any, Any]:
     try:
         maybe = _com_get(app, "Application")
         if isinstance(maybe, _ComPtr) and maybe.ptr:
@@ -2106,24 +2229,23 @@ def _app_root(app: _ComPtr):
     return app, None
 
 
-def _textmaker_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
-    """SoftMaker TextMaker OLE Automation: .doc -> .docx (tmFormatOpenXML = 17).
-
-    Nếu TextMaker đang chạy sẵn, CreateObject sẽ gắn vào instance đó; chỉ đóng đúng
-    tài liệu mình mở và KHÔNG gọi Quit để không đụng tài liệu người dùng đang mở.
-    """
+def _textmaker_convert_core(src: str, dst: str, state: dict) -> tuple[bool, str]:
     ole32, _oleaut32 = _com_api()
     hr_init = ole32.CoInitializeEx(None, _COM_COINIT_APARTMENTTHREADED)
     if hr_init < 0:
-        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 0xFFFFFFFF)
+        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 4294967295)
     owns = not state.get("existing_pids")
-    app = root = extra_root = docs = doc = None
+    app: Any = None
+    root: Any = None
+    extra_root: Any = None
+    docs: Any = None
+    doc: Any = None
     try:
         app = _com_create(ole32, "TextMaker.Application")
         root, extra_root = _app_root(app)
         docs = _com_get(root, "Documents")
         doc = _com_method(docs, "Open", src, False, want_result=True)
-        _com_method(doc, "SaveAs", dst, 17)  # tmFormatOpenXML -> .docx
+        _com_method(doc, "SaveAs", dst, 17)
         _com_method(doc, "Close", 0)
         doc.release()
         doc = None
@@ -2167,20 +2289,23 @@ def _textmaker_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]
             pass
 
 
-def _planmaker_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]:
-    """SoftMaker PlanMaker OLE Automation: .xls -> .xlsx (pmFormatMSXML = 23)."""
+def _planmaker_convert_core(src: str, dst: str, state: dict) -> tuple[bool, str]:
     ole32, _oleaut32 = _com_api()
     hr_init = ole32.CoInitializeEx(None, _COM_COINIT_APARTMENTTHREADED)
     if hr_init < 0:
-        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 0xFFFFFFFF)
+        return False, "CoInitializeEx lỗi %#010x" % (hr_init & 4294967295)
     owns = not state.get("existing_pids")
-    app = root = extra_root = wbs = wb = None
+    app: Any = None
+    root: Any = None
+    extra_root: Any = None
+    wbs: Any = None
+    wb: Any = None
     try:
         app = _com_create(ole32, "PlanMaker.Application")
         root, extra_root = _app_root(app)
         wbs = _com_get(root, "Workbooks")
         wb = _com_method(wbs, "Open", src, False, want_result=True)
-        _com_method(wb, "SaveAs", dst, 23)  # pmFormatMSXML -> .xlsx
+        _com_method(wb, "SaveAs", dst, 23)
         _com_method(wb, "Close", 0)
         wb.release()
         wb = None
@@ -2224,20 +2349,19 @@ def _planmaker_convert_core(src: str, dst: str, state: dict) -> Tuple[bool, str]
             pass
 
 
-def _textmaker_convert_exec(src: str, dst: str, timeout: int) -> Tuple[bool, str]:
-    return _office_convert_exec(_textmaker_convert_core, src, dst, timeout, "textmaker", "TextMaker")
+def _textmaker_convert_exec(src: str, dst: str, timeout: int) -> tuple[bool, str]:
+    return _office_convert_exec(
+        _textmaker_convert_core, src, dst, timeout, "textmaker", "TextMaker"
+    )
 
 
-def _planmaker_convert_exec(src: str, dst: str, timeout: int) -> Tuple[bool, str]:
-    return _office_convert_exec(_planmaker_convert_core, src, dst, timeout, "planmaker", "PlanMaker")
+def _planmaker_convert_exec(src: str, dst: str, timeout: int) -> tuple[bool, str]:
+    return _office_convert_exec(
+        _planmaker_convert_core, src, dst, timeout, "planmaker", "PlanMaker"
+    )
 
 
-# --------------------------------------------------------------------------- #
-# fallback thuần Python (WinPE không có Office/TextMaker/PlanMaker):
-#   .doc -> .docx : thư viện doc2docx (pip: msdoc2docx, chỉ dùng stdlib)
-#   .xls -> .xlsx : xlrd + openpyxl (giữ giá trị, định dạng, merge, cột/dòng)
-# --------------------------------------------------------------------------- #
-def _doc2docx_exec(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
+def _doc2docx_exec(src: str, dst: str, _timeout: int = 300) -> tuple[bool, str]:
     try:
         from doc2docx import convert as _doc2docx_convert
     except Exception as e:
@@ -2252,21 +2376,47 @@ def _doc2docx_exec(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
 
 
 _XLS_BORDER_STYLES = {
-    1: "thin", 2: "medium", 3: "dashed", 4: "dotted", 5: "thick",
-    6: "double", 7: "hair", 8: "mediumDashed", 9: "dashDot",
-    10: "mediumDashDot", 11: "dashDotDot", 12: "mediumDashDotDot",
+    1: "thin",
+    2: "medium",
+    3: "dashed",
+    4: "dotted",
+    5: "thick",
+    6: "double",
+    7: "hair",
+    8: "mediumDashed",
+    9: "dashDot",
+    10: "mediumDashDot",
+    11: "dashDotDot",
+    12: "mediumDashDotDot",
     13: "slantDashDot",
 }
 _XLS_FILL_PATTERNS = {
-    2: "mediumGray", 3: "darkGray", 4: "lightGray", 5: "darkHorizontal",
-    6: "darkVertical", 7: "darkDown", 8: "darkUp", 9: "darkGrid",
-    10: "darkTrellis", 11: "lightHorizontal", 12: "lightVertical",
-    13: "lightDown", 14: "lightUp", 15: "lightGrid", 16: "lightTrellis",
-    17: "gray125", 18: "gray0625",
+    2: "mediumGray",
+    3: "darkGray",
+    4: "lightGray",
+    5: "darkHorizontal",
+    6: "darkVertical",
+    7: "darkDown",
+    8: "darkUp",
+    9: "darkGrid",
+    10: "darkTrellis",
+    11: "lightHorizontal",
+    12: "lightVertical",
+    13: "lightDown",
+    14: "lightUp",
+    15: "lightGrid",
+    16: "lightTrellis",
+    17: "gray125",
+    18: "gray0625",
 }
 _XLS_H_ALIGN = {
-    1: "left", 2: "center", 3: "right", 4: "fill", 5: "justify",
-    6: "centerContinuous", 7: "distributed",
+    1: "left",
+    2: "center",
+    3: "right",
+    4: "fill",
+    5: "justify",
+    6: "centerContinuous",
+    7: "distributed",
 }
 _XLS_V_ALIGN = {0: "top", 1: "center", 2: "bottom", 3: "justify", 4: "distributed"}
 
@@ -2286,17 +2436,17 @@ def _xls_color(book, idx):
 
 
 def _xls_clean_text(s: str) -> str:
-    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
+    return re.sub("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]", "", s)
 
 
 def _xls_safe_sheet_title(title: str, used: set) -> str:
-    t = re.sub(r"[\[\]\:\*\?\/\\]", "_", title or "Sheet").strip("'") or "Sheet"
+    t = re.sub("[\\[\\]\\:\\*\\?\\/\\\\]", "_", title or "Sheet").strip("'") or "Sheet"
     t = t[:31]
     base = t
     i = 1
     while t.lower() in used:
         suffix = "_%d" % i
-        t = base[:31 - len(suffix)] + suffix
+        t = base[: 31 - len(suffix)] + suffix
         i += 1
     used.add(t.lower())
     return t
@@ -2309,7 +2459,7 @@ def _decode_text_blob(raw: bytes) -> str:
         except Exception:
             pass
     head = raw[:4096].decode("ascii", "ignore")
-    m = re.search(r"charset\s*=\s*[\"']?([A-Za-z0-9_\-]+)", head, re.I)
+    m = re.search("charset\\s*=\\s*[\\\"']?([A-Za-z0-9_\\-]+)", head, re.IGNORECASE)
     encs = ["utf-8-sig"]
     if m:
         encs.insert(0, m.group(1).lower())
@@ -2328,11 +2478,11 @@ def _text_cell_value(text: str):
     s = text.strip()
     if not s:
         return None
-    if re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)", s):
+    if re.fullmatch("[+-]?(?:\\d+\\.?\\d*|\\.\\d+)", s):
         if len(s) > 1 and s[0] == "0" and s[1].isdigit():
             return s
         try:
-            return int(s) if re.fullmatch(r"[+-]?\d+", s) else float(s)
+            return int(s) if re.fullmatch("[+-]?\\d+", s) else float(s)
         except Exception:
             return s
     return s
@@ -2349,42 +2499,48 @@ def _html_tables_to_workbook(raw: bytes, Workbook):
             self._row = None
             self._cell = None
 
-        def handle_starttag(self, tag, attrs):
-            tag = tag.lower()
-            if tag == "table":
+        def handle_starttag(
+            self, tag: str, attrs: list[tuple[str, str | None]]
+        ) -> None:
+            tag_low = tag.lower()
+            if tag_low == "table":
                 self._stack.append([])
-            elif tag == "tr" and self._stack:
+            elif tag_low == "tr" and self._stack:
                 self._row = []
-            elif tag in ("td", "th") and self._row is not None:
+            elif tag_low in ("td", "th") and self._row is not None:
                 a = dict(attrs)
                 try:
-                    cs = max(1, int(a.get("colspan", "1")))
+                    cs = max(1, int(a.get("colspan") or "1"))
                 except Exception:
                     cs = 1
                 try:
-                    rs = max(1, int(a.get("rowspan", "1")))
+                    rs = max(1, int(a.get("rowspan") or "1"))
                 except Exception:
                     rs = 1
                 self._cell = [[], cs, rs]
-            elif tag == "br" and self._cell is not None:
+            elif tag_low == "br" and self._cell is not None:
                 self._cell[0].append("\n")
 
-        def handle_endtag(self, tag):
-            tag = tag.lower()
-            if tag in ("td", "th") and self._cell is not None and self._row is not None:
-                text = re.sub(r"[ \t\r\f\v]+", " ", "".join(self._cell[0])).strip()
+        def handle_endtag(self, tag: str) -> None:
+            tag_low = tag.lower()
+            if (
+                tag_low in ("td", "th")
+                and self._cell is not None
+                and (self._row is not None)
+            ):
+                text = re.sub("[ \\t\\r\\f\\v]+", " ", "".join(self._cell[0])).strip()
                 self._row.append((text, self._cell[1], self._cell[2]))
                 self._cell = None
-            elif tag == "tr" and self._row is not None and self._stack:
+            elif tag_low == "tr" and self._row is not None and self._stack:
                 if self._row:
                     self._stack[-1].append(self._row)
                 self._row = None
-            elif tag == "table" and self._stack:
+            elif tag_low == "table" and self._stack:
                 t = self._stack.pop()
                 if t:
                     self.tables.append(t)
 
-        def handle_data(self, data):
+        def handle_data(self, data: str) -> None:
             if self._cell is not None:
                 self._cell[0].append(data)
 
@@ -2393,15 +2549,18 @@ def _html_tables_to_workbook(raw: bytes, Workbook):
     if not parser.tables:
         return None
     wb = Workbook()
-    used = set()
+    used: set[str] = set()
     first = True
+    ws: Any = None
     for rows in parser.tables:
         if first:
             ws = wb.active
             ws.title = _xls_safe_sheet_title("Sheet1", used)
             first = False
         else:
-            ws = wb.create_sheet(title=_xls_safe_sheet_title("Sheet%d" % (len(used) + 1), used))
+            ws = wb.create_sheet(
+                title=_xls_safe_sheet_title("Sheet%d" % (len(used) + 1), used)
+            )
         grid = {}
         merges = []
         for rr, row in enumerate(rows):
@@ -2411,7 +2570,7 @@ def _html_tables_to_workbook(raw: bytes, Workbook):
                     cc += 1
                 for dr in range(rs):
                     for dc in range(cs):
-                        grid[(rr + dr, cc + dc)] = (text if (dr == 0 and dc == 0) else None)
+                        grid[rr + dr, cc + dc] = text if dr == 0 and dc == 0 else None
                 if cs > 1 or rs > 1:
                     merges.append((rr, rr + rs, cc, cc + cs))
                 cc += cs
@@ -2420,7 +2579,9 @@ def _html_tables_to_workbook(raw: bytes, Workbook):
                 ws.cell(row=rr + 1, column=cc + 1, value=_text_cell_value(text))
         for r0, r1, c0, c1 in merges:
             try:
-                ws.merge_cells(start_row=r0 + 1, end_row=r1, start_column=c0 + 1, end_column=c1)
+                ws.merge_cells(
+                    start_row=r0 + 1, end_row=r1, start_column=c0 + 1, end_column=c1
+                )
             except Exception:
                 pass
     return wb
@@ -2437,7 +2598,7 @@ def _xml_color(val):
     if not val:
         return None
     v = val.strip().lstrip("#")
-    if re.fullmatch(r"[0-9A-Fa-f]{6}", v):
+    if re.fullmatch("[0-9A-Fa-f]{6}", v):
         return "FF" + v.upper()
     return None
 
@@ -2445,30 +2606,30 @@ def _xml_color(val):
 def _spreadsheetml_to_workbook(raw: bytes, Workbook):
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
+
     text = _decode_text_blob(raw)
     if "urn:schemas-microsoft-com:office:spreadsheet" not in text:
         return None
     try:
-        root = ET.fromstring(raw)
+        root = safe_fromstring(raw)
     except Exception:
         try:
-            root = ET.fromstring(text)
+            root = safe_fromstring(text)
         except Exception:
             return None
     wb = Workbook()
-    used = set()
+    used: set[str] = set()
 
-    def child(el, name):
-        for c in list(el):
-            if c.tag.rsplit("}", 1)[-1] == name:
-                return c
-        return None
+    def child(el, tag_name):
+        return next((c for c in list(el) if c.tag.rsplit("}", 1)[-1] == tag_name), None)
 
-    def children(el, name):
-        return [c for c in list(el) if c.tag.rsplit("}", 1)[-1] == name]
+    def children(el, tag_name):
+        return [c for c in list(el) if c.tag.rsplit("}", 1)[-1] == tag_name]
 
     styles = {}
-    styles_el = next((c for c in root.iter() if c.tag.rsplit("}", 1)[-1] == "Styles"), None)
+    styles_el = next(
+        (c for c in root.iter() if c.tag.rsplit("}", 1)[-1] == "Styles"), None
+    )
     if styles_el is not None:
         for st in children(styles_el, "Style"):
             sid = _ss_attr(st, "ID")
@@ -2480,12 +2641,15 @@ def _spreadsheetml_to_workbook(raw: bytes, Workbook):
                 kwargs["number_format"] = _ss_attr(nf, "Format")
             fo = child(st, "Font")
             if fo is not None:
+                font_size = _ss_attr(fo, "Size")
                 kwargs["font"] = Font(
                     name=_ss_attr(fo, "FontName"),
-                    size=float(_ss_attr(fo, "Size")) if _ss_attr(fo, "Size") else None,
-                    bold=(_ss_attr(fo, "Bold") in ("1", "true", "True")),
-                    italic=(_ss_attr(fo, "Italic") in ("1", "true", "True")),
-                    underline=("single" if _ss_attr(fo, "Underline") in ("1", "true", "True", "Single") else None),
+                    size=float(font_size) if font_size else None,
+                    bold=_ss_attr(fo, "Bold") in ("1", "true", "True"),
+                    italic=_ss_attr(fo, "Italic") in ("1", "true", "True"),
+                    underline="single"
+                    if _ss_attr(fo, "Underline") in ("1", "true", "True", "Single")
+                    else None,
                     color=_xml_color(_ss_attr(fo, "Color")),
                 )
             it = child(st, "Interior")
@@ -2493,17 +2657,32 @@ def _spreadsheetml_to_workbook(raw: bytes, Workbook):
                 pat = (_ss_attr(it, "Pattern") or "").lower()
                 col = _xml_color(_ss_attr(it, "Color"))
                 if pat == "solid" and col:
-                    kwargs["fill"] = PatternFill(fill_type="solid", start_color=col, end_color=col)
-            al = child(st, "Alignment")
-            if al is not None:
-                hmap = {"left": "left", "center": "center", "right": "right",
-                        "justify": "justify", "fill": "fill", "distributed": "distributed"}
-                vmap = {"top": "top", "center": "center", "bottom": "bottom",
-                        "justify": "justify", "distributed": "distributed"}
+                    kwargs["fill"] = PatternFill(
+                        fill_type="solid", start_color=col, end_color=col
+                    )
+            align_el = child(st, "Alignment")
+            if align_el is not None:
+                hmap = {
+                    "left": "left",
+                    "center": "center",
+                    "right": "right",
+                    "justify": "justify",
+                    "fill": "fill",
+                    "distributed": "distributed",
+                }
+                vmap = {
+                    "top": "top",
+                    "center": "center",
+                    "bottom": "bottom",
+                    "justify": "justify",
+                    "distributed": "distributed",
+                }
                 kwargs["alignment"] = Alignment(
-                    horizontal=hmap.get((_ss_attr(al, "Horizontal") or "").lower()),
-                    vertical=vmap.get((_ss_attr(al, "Vertical") or "").lower()),
-                    wrap_text=(_ss_attr(al, "WrapText") in ("1", "true", "True")),
+                    horizontal=hmap.get(
+                        (_ss_attr(align_el, "Horizontal") or "").lower()
+                    ),
+                    vertical=vmap.get((_ss_attr(align_el, "Vertical") or "").lower()),
+                    wrap_text=_ss_attr(align_el, "WrapText") in ("1", "true", "True"),
                 )
             borders_el = child(st, "Borders")
             if borders_el is not None:
@@ -2516,20 +2695,22 @@ def _spreadsheetml_to_workbook(raw: bytes, Workbook):
                 if sides:
                     kwargs["border"] = Border(**sides)
             styles[sid] = kwargs
-
     sheets = children(root, "Worksheet")
     if not sheets:
         sheets = [c for c in root.iter() if c.tag.rsplit("}", 1)[-1] == "Worksheet"]
     first = True
     for ws_el in sheets:
         name = _ss_attr(ws_el, "Name") or "Sheet"
+        ws: Any
         if first:
             ws = wb.active
             ws.title = _xls_safe_sheet_title(name, used)
             first = False
         else:
             ws = wb.create_sheet(title=_xls_safe_sheet_title(name, used))
-        table = next((c for c in ws_el.iter() if c.tag.rsplit("}", 1)[-1] == "Table"), None)
+        table = next(
+            (c for c in ws_el.iter() if c.tag.rsplit("}", 1)[-1] == "Table"), None
+        )
         if table is None:
             continue
         for col_el in children(table, "Column"):
@@ -2556,11 +2737,12 @@ def _spreadsheetml_to_workbook(raw: bytes, Workbook):
                         col_no = int(cidx)
                     except Exception:
                         pass
-                data_el = child(cell_el, "Data")
-                value = None
-                if data_el is not None and data_el.text is not None:
-                    t = (_ss_attr(data_el, "Type") or "String").lower()
-                    raw_val = data_el.text
+                data_node = child(cell_el, "Data")
+                value: Any = None
+                if data_node is not None and data_node.text is not None:
+                    type_name = _ss_attr(data_node, "Type") or "String"
+                    t = type_name.lower()
+                    raw_val = data_node.text or ""
                     if t == "number":
                         try:
                             value = float(raw_val) if "." in raw_val else int(raw_val)
@@ -2570,7 +2752,9 @@ def _spreadsheetml_to_workbook(raw: bytes, Workbook):
                         value = raw_val.strip().lower() in ("1", "true")
                     elif t == "datetime":
                         try:
-                            value = __import__("datetime").datetime.fromisoformat(raw_val.replace("Z", "+00:00"))
+                            value = __import__("datetime").datetime.fromisoformat(
+                                raw_val.replace("Z", "+00:00")
+                            )
                         except Exception:
                             value = raw_val
                     else:
@@ -2589,8 +2773,12 @@ def _spreadsheetml_to_workbook(raw: bytes, Workbook):
                 md = _ss_attr(cell_el, "MergeDown")
                 if ma or md:
                     try:
-                        ws.merge_cells(start_row=row_no, end_row=row_no + int(md or 0),
-                                       start_column=col_no, end_column=col_no + int(ma or 0))
+                        ws.merge_cells(
+                            start_row=row_no,
+                            end_row=row_no + int(md or 0),
+                            start_column=col_no,
+                            end_column=col_no + int(ma or 0),
+                        )
                     except Exception:
                         pass
                 col_no += 1
@@ -2612,12 +2800,19 @@ def _spreadsheetml_to_workbook(raw: bytes, Workbook):
 
 def _delimited_to_workbook(raw: bytes, Workbook):
     import csv
+
     text = _decode_text_blob(raw)
     if not text.strip() or "\x00" in text[:200]:
         return None
     lines = text.splitlines()
     sample = "\n".join(lines[:30])
-    delim = "\t" if "\t" in sample else (";" if sample.count(";") > sample.count(",") else ",")
+    delim = (
+        "\t"
+        if "\t" in sample
+        else ";"
+        if sample.count(";") > sample.count(",")
+        else ","
+    )
     rows = list(csv.reader(io.StringIO(text), delimiter=delim))
     if not rows:
         return None
@@ -2626,9 +2821,9 @@ def _delimited_to_workbook(raw: bytes, Workbook):
     ws.title = "Sheet1"
     for r, row in enumerate(rows):
         for c, val in enumerate(row):
-            v = _text_cell_value(val)
-            if v is not None:
-                ws.cell(row=r + 1, column=c + 1, value=v)
+            cell_value = _text_cell_value(val)
+            if cell_value is not None:
+                ws.cell(row=r + 1, column=c + 1, value=cell_value)
     return wb
 
 
@@ -2638,29 +2833,29 @@ def _text_table_to_workbook(raw: bytes, Workbook):
     if stripped[:1] == b"<" or b"<table" in head.lower() or b"<html" in head.lower():
         txt = _decode_text_blob(raw)
         if "urn:schemas-microsoft-com:office:spreadsheet" in txt:
-            wb = _spreadsheetml_to_workbook(raw, Workbook)
-            if wb is not None:
-                return wb
-        wb = _html_tables_to_workbook(raw, Workbook)
-        if wb is not None:
-            return wb
+            wb_cand = _spreadsheetml_to_workbook(raw, Workbook)
+            if wb_cand is not None:
+                return wb_cand
+        wb_html = _html_tables_to_workbook(raw, Workbook)
+        if wb_html is not None:
+            return wb_html
     if stripped[:5] == b"<?xml":
-        wb = _spreadsheetml_to_workbook(raw, Workbook)
-        if wb is not None:
-            return wb
+        wb_cand2 = _spreadsheetml_to_workbook(raw, Workbook)
+        if wb_cand2 is not None:
+            return wb_cand2
     return _delimited_to_workbook(raw, Workbook)
 
 
-def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
+def _xls_to_xlsx_pure(src: str, dst: str) -> tuple[bool, str]:
     try:
         import xlrd
     except Exception as e:
         return False, "thiếu thư viện xlrd (%s)" % e
     try:
         from openpyxl import Workbook
+        from openpyxl.comments import Comment
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
         from openpyxl.utils import get_column_letter
-        from openpyxl.comments import Comment
     except Exception as e:
         return False, "thiếu thư viện openpyxl (%s)" % e
     try:
@@ -2671,18 +2866,20 @@ def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
     try:
         book = xlrd.open_workbook(file_contents=raw, formatting_info=True)
     except Exception as e_xls:
-        # .xls thực chất là HTML/SpreadsheetML/CSV/TSV đổi đuôi
         try:
             wb_txt = _text_table_to_workbook(raw, Workbook)
         except Exception as e_txt:
-            return False, "%s: %s; fallback text: %s" % (type(e_xls).__name__, e_xls, e_txt)
+            return (
+                False,
+                "%s: %s; fallback text: %s" % (type(e_xls).__name__, e_xls, e_txt),
+            )
         if wb_txt is None:
             return False, "%s: %s" % (type(e_xls).__name__, e_xls)
         try:
             out = io.BytesIO()
             wb_txt.save(out)
-            with open(hp(dst), "wb") as f:
-                f.write(out.getvalue())
+            with open(hp(dst), "wb") as fw:
+                fw.write(out.getvalue())
             return True, ""
         except Exception as e:
             return False, "lưu xlsx lỗi: %s" % e
@@ -2691,14 +2888,17 @@ def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
         if nsheets <= 0:
             return False, "workbook không có sheet nào"
         wb = Workbook()
-        used_titles = set()
-        style_cache = {}
+        used_titles: set[str] = set()
+        style_cache: dict[int, Any] = {}
 
         def side(style_idx, colour_idx):
             st = _XLS_BORDER_STYLES.get(int(style_idx or 0))
             if not st:
                 return Side()
-            return Side(style=st, color=_xls_color(book, colour_idx) or "FF000000")
+            return Side(
+                style=cast(Any, st),
+                color=_xls_color(book, colour_idx) or "FF000000",
+            )
 
         def style_for(xf_idx):
             if xf_idx in style_cache:
@@ -2711,20 +2911,24 @@ def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
                 underline = "single"
             elif ut == 2:
                 underline = "double"
-            elif ut == 0x21:
+            elif ut == 33:
                 underline = "singleAccounting"
-            elif ut == 0x22:
+            elif ut == 34:
                 underline = "doubleAccounting"
             esc = int(getattr(f, "escapement", 0) or 0)
             font = Font(
                 name=f.name or None,
-                size=(float(f.height) / 20.0) if f.height else None,
+                size=float(f.height) / 20.0 if f.height else None,
                 bold=bool(getattr(f, "bold", False) or getattr(f, "weight", 0) >= 700),
                 italic=bool(f.italic),
                 underline=underline,
                 strike=bool(getattr(f, "struck_out", 0)),
                 color=_xls_color(book, f.colour_index),
-                vertAlign=("superscript" if esc == 1 else "subscript" if esc == 2 else None),
+                vertAlign="superscript"
+                if esc == 1
+                else "subscript"
+                if esc == 2
+                else None,
             )
             bg = xf.background
             pat = int(getattr(bg, "fill_pattern", 0) or 0)
@@ -2733,21 +2937,27 @@ def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
             if pat == 0:
                 fill = PatternFill()
             elif pat == 1:
-                fill = PatternFill(fill_type="solid",
-                                   start_color=fg or "FF000000",
-                                   end_color=fg or "FF000000")
+                fill = PatternFill(
+                    fill_type="solid",
+                    start_color=fg or "FF000000",
+                    end_color=fg or "FF000000",
+                )
             else:
-                fill = PatternFill(fill_type=_XLS_FILL_PATTERNS.get(pat, "gray125"),
-                                   start_color=fg or "FF000000",
-                                   end_color=bkg or "FFFFFFFF")
+                fill = PatternFill(
+                    fill_type=cast(Any, _XLS_FILL_PATTERNS.get(pat, "gray125")),
+                    start_color=fg or "FF000000",
+                    end_color=bkg or "FFFFFFFF",
+                )
             bd = xf.border
             border = Border(
                 left=side(bd.left_line_style, bd.left_colour_index),
                 right=side(bd.right_line_style, bd.right_colour_index),
                 top=side(bd.top_line_style, bd.top_colour_index),
                 bottom=side(bd.bottom_line_style, bd.bottom_colour_index),
-                diagonal=side(getattr(bd, "diag_line_style", 0),
-                              getattr(bd, "diag_colour_index", 0)),
+                diagonal=side(
+                    getattr(bd, "diag_line_style", 0),
+                    getattr(bd, "diag_colour_index", 0),
+                ),
             )
             al = xf.alignment
             rot = int(getattr(al, "rotation", 0) or 0)
@@ -2768,7 +2978,11 @@ def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
             numfmt = None
             try:
                 finfo = book.format_map.get(xf.format_key)
-                if finfo and finfo.format_str and finfo.format_str.strip().lower() != "general":
+                if (
+                    finfo
+                    and finfo.format_str
+                    and (finfo.format_str.strip().lower() != "general")
+                ):
                     numfmt = finfo.format_str
             except Exception:
                 pass
@@ -2780,20 +2994,28 @@ def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
             if int(getattr(xf.background, "fill_pattern", 0) or 0):
                 return True
             bd = xf.border
-            return any(int(getattr(bd, a, 0) or 0) for a in (
-                "top_line_style", "bottom_line_style", "left_line_style",
-                "right_line_style", "diag_line_style"))
+            return any(
+                int(getattr(bd, a, 0) or 0)
+                for a in (
+                    "top_line_style",
+                    "bottom_line_style",
+                    "left_line_style",
+                    "right_line_style",
+                    "diag_line_style",
+                )
+            )
 
-        def apply_style(c, xf_idx):
+        def apply_style(cell, xf_idx):
             font, fill, border, alignment, numfmt = style_for(xf_idx)
-            c.font = font
-            c.fill = fill
-            c.border = border
-            c.alignment = alignment
+            cell.font = font
+            cell.fill = fill
+            cell.border = border
+            cell.alignment = alignment
             if numfmt:
-                c.number_format = numfmt
+                cell.number_format = numfmt
 
         active_index = 0
+        ws: Any
         for si in range(nsheets):
             sh = book.sheet_by_index(si)
             title = _xls_safe_sheet_title(sh.name, used_titles)
@@ -2815,29 +3037,38 @@ def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
                     ctype = src_cell.ctype
                     if ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
                         if has_box(src_cell.xf_index):
-                            apply_style(ws.cell(row=rx + 1, column=cx + 1),
-                                        src_cell.xf_index)
+                            apply_style(
+                                ws.cell(row=rx + 1, column=cx + 1), src_cell.xf_index
+                            )
                         continue
                     value = src_cell.value
                     if ctype == xlrd.XL_CELL_DATE:
                         try:
-                            value = xlrd.xldate_as_datetime(value, book.datemode)
+                            value = xlrd.xldate_as_datetime(
+                                cast(float, value), book.datemode
+                            )
                         except Exception:
                             pass
                     elif ctype == xlrd.XL_CELL_BOOLEAN:
                         value = bool(value)
                     elif ctype == xlrd.XL_CELL_ERROR:
-                        value = xlrd.error_text_from_code.get(value, "#VALUE!")
+                        value = xlrd.error_text_from_code.get(
+                            cast(int, value), "#VALUE!"
+                        )
                     elif ctype == xlrd.XL_CELL_TEXT:
                         value = _xls_clean_text(str(value))
                     c = ws.cell(row=rx + 1, column=cx + 1, value=value)
                     apply_style(c, src_cell.xf_index)
-            for rng_ in (getattr(sh, "merged_cells", None) or []):
+            for rng_ in getattr(sh, "merged_cells", None) or []:
                 try:
                     rlo, rhi, clo, chi = rng_
                     if rhi > rlo and chi > clo:
-                        ws.merge_cells(start_row=rlo + 1, end_row=rhi,
-                                       start_column=clo + 1, end_column=chi)
+                        ws.merge_cells(
+                            start_row=rlo + 1,
+                            end_row=rhi,
+                            start_column=clo + 1,
+                            end_column=chi,
+                        )
                 except Exception:
                     pass
             for colx, ci in (getattr(sh, "colinfo_map", None) or {}).items():
@@ -2865,7 +3096,9 @@ def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
                     hp_ = int(getattr(sh, "horz_split_pos", 0) or 0)
                     vp_ = int(getattr(sh, "vert_split_pos", 0) or 0)
                     if hp_ or vp_:
-                        ws.freeze_panes = ws.cell(row=vp_ + 1, column=hp_ + 1).coordinate
+                        ws.freeze_panes = ws.cell(
+                            row=vp_ + 1, column=hp_ + 1
+                        ).coordinate
                 except Exception:
                     pass
             for key, hl in (getattr(sh, "hyperlink_map", None) or {}).items():
@@ -2891,8 +3124,8 @@ def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
             wb.active = active_index
         out = io.BytesIO()
         wb.save(out)
-        with open(hp(dst), "wb") as f:
-            f.write(out.getvalue())
+        with open(hp(dst), "wb") as fw:
+            fw.write(out.getvalue())
         return True, ""
     except Exception as e:
         return False, "%s: %s" % (type(e).__name__, e)
@@ -2903,19 +3136,23 @@ def _xls_to_xlsx_pure(src: str, dst: str) -> Tuple[bool, str]:
             pass
 
 
-def _xls_pure_exec(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
+def _xls_pure_exec(src: str, dst: str, _timeout: int = 300) -> tuple[bool, str]:
     return _xls_to_xlsx_pure(src, dst)
 
 
-def _word_convert_dispatch(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str, str]:
-    errors: List[str] = []
+def _word_convert_dispatch(
+    src: str, dst: str, timeout: int = 300
+) -> tuple[bool, str, str]:
+    errors: list[str] = []
     if _progid_available("Word.Application"):
         ok, err = _office_convert_staged(src, dst, timeout, _word_convert_exec, ".docx")
         if ok:
             return True, "", "Word"
         errors.append("Word: " + err)
     if _progid_available("TextMaker.Application"):
-        ok, err = _office_convert_staged(src, dst, timeout, _textmaker_convert_exec, ".docx")
+        ok, err = _office_convert_staged(
+            src, dst, timeout, _textmaker_convert_exec, ".docx"
+        )
         if ok:
             return True, "", "TextMaker"
         errors.append("TextMaker: " + err)
@@ -2926,15 +3163,21 @@ def _word_convert_dispatch(src: str, dst: str, timeout: int = 300) -> Tuple[bool
     return False, " | ".join(errors) or "không có bộ chuyển đổi .doc", ""
 
 
-def _excel_convert_dispatch(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str, str]:
-    errors: List[str] = []
+def _excel_convert_dispatch(
+    src: str, dst: str, timeout: int = 300
+) -> tuple[bool, str, str]:
+    errors: list[str] = []
     if _progid_available("Excel.Application"):
-        ok, err = _office_convert_staged(src, dst, timeout, _excel_convert_exec, ".xlsx")
+        ok, err = _office_convert_staged(
+            src, dst, timeout, _excel_convert_exec, ".xlsx"
+        )
         if ok:
             return True, "", "Excel"
         errors.append("Excel: " + err)
     if _progid_available("PlanMaker.Application"):
-        ok, err = _office_convert_staged(src, dst, timeout, _planmaker_convert_exec, ".xlsx")
+        ok, err = _office_convert_staged(
+            src, dst, timeout, _planmaker_convert_exec, ".xlsx"
+        )
         if ok:
             return True, "", "PlanMaker"
         errors.append("PlanMaker: " + err)
@@ -2945,29 +3188,28 @@ def _excel_convert_dispatch(src: str, dst: str, timeout: int = 300) -> Tuple[boo
     return False, " | ".join(errors) or "không có bộ chuyển đổi .xls", ""
 
 
-def word_convert(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
+def word_convert(src: str, dst: str, timeout: int = 300) -> tuple[bool, str]:
     ok, err, _engine = _word_convert_dispatch(src, dst, timeout)
     return ok, err
 
 
-def excel_convert(src: str, dst: str, timeout: int = 300) -> Tuple[bool, str]:
+def excel_convert(src: str, dst: str, timeout: int = 300) -> tuple[bool, str]:
     ok, err, _engine = _excel_convert_dispatch(src, dst, timeout)
     return ok, err
 
 
-# --------------------------------------------------------------------------- #
-# xử lý 1 file
-# --------------------------------------------------------------------------- #
 @dataclass
 class Stats:
     scanned: int = 0
-    repaired: int = 0        # .docx chứa nội dung docm -> sửa tại chỗ
-    renamed: int = 0         # .docm / .doc / .xls (package OOXML) / .xlsm -> .docx/.xlsx
-    converted: int = 0       # .doc/.xls nhị phân -> .docx/.xlsx qua Word/Excel COM
+    repaired: int = 0
+    renamed: int = 0
+    converted: int = 0
     clean: int = 0
     failed: int = 0
     skipped: int = 0
-    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
 
     def add(self, name: str, n: int = 1) -> None:
         with self._lock:
@@ -2975,8 +3217,7 @@ class Stats:
 
     def line(self) -> str:
         with self._lock:
-            return (f"quét {self.scanned} | sửa {self.repaired} | đổi tên {self.renamed} | "
-                    f"convert {self.converted} | sạch {self.clean} | lỗi {self.failed} | bỏ qua {self.skipped}")
+            return f"quét {self.scanned} | sửa {self.repaired} | đổi tên {self.renamed} | convert {self.converted} | sạch {self.clean} | lỗi {self.failed} | bỏ qua {self.skipped}"
 
 
 _TARGET_LOCK = threading.Lock()
@@ -2984,12 +3225,7 @@ _RESERVED_TARGETS: set = set()
 _QUARANTINE_LOCK = threading.Lock()
 
 
-def _reserve_target(path: str, out_ext: str, lock_dir: Optional[str] = None) -> str:
-    """Chọn tên đích không trùng file đang có / worker khác đang ghi.
-
-    lock_dir: thư mục khóa tạm dùng chung giữa các tiến trình (tạo file marker
-    bằng O_CREAT|O_EXCL); nếu None chỉ khóa trong nội bộ tiến trình.
-    """
+def _reserve_target(path: str, out_ext: str, lock_dir: str | None = None) -> str:
     base = os.path.splitext(path)[0]
     want = base + out_ext
     if os.path.normcase(want) == os.path.normcase(path):
@@ -3001,14 +3237,15 @@ def _reserve_target(path: str, out_ext: str, lock_dir: Optional[str] = None) -> 
                 continue
             key = os.path.normcase(target)
             if lock_dir:
-                digest = hashlib.sha1(key.encode("utf-8", "surrogatepass")).hexdigest()
+                digest = hashlib.sha256(
+                    key.encode("utf-8", "surrogatepass")
+                ).hexdigest()
                 marker = os.path.join(lock_dir, digest + ".lk")
                 try:
                     fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 except FileExistsError:
                     continue
                 os.close(fd)
-                # Có thể file đích vừa xuất hiện trước khi marker được tạo
                 if os.path.exists(hp(target)):
                     try:
                         os.unlink(marker)
@@ -3059,13 +3296,20 @@ def quarantine_copy(src: str, root: str, qdir: str) -> None:
         shutil.copy2(hp(src), hp(dst))
 
 
-def process_file(path: str, root: str, *, backup: bool, qdir: str,
-                 log: Log, stats: Stats, dry_run: bool,
-                 lock_dir: Optional[str] = None) -> None:
+def process_file(
+    path: str,
+    root: str,
+    *,
+    backup: bool,
+    qdir: str,
+    log: Log,
+    stats: Stats,
+    dry_run: bool,
+    lock_dir: str | None = None,
+) -> None:
     stats.add("scanned")
     f = inspect(path)
     rel = os.path.relpath(path, root)
-
     if f.kind == "broken":
         stats.add("failed")
         log(f"{rel}: BỎ QUA - {', '.join(f.reasons)}", "err")
@@ -3076,31 +3320,27 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
         return
     if f.kind == "encrypted":
         stats.add("skipped")
-        log(f"{rel}: file mã hoá bằng mật khẩu, không xử lý được (mở bằng Word/Excel rồi Save As)", "skip")
+        log(
+            f"{rel}: file mã hoá bằng mật khẩu, không xử lý được (mở bằng Word/Excel rồi Save As)",
+            "skip",
+        )
         return
-
     if f.kind == "clean":
-        # file sạch (docx/xlsx/xlsm/docm lành): chỉ đếm vào dòng tổng kết, không in từng file
         stats.add("clean")
         return
-
     keep_macros = bool(f.m0yv and f.legit_vba)
     if keep_macros:
         out_ext = ".docm" if f.family == "word" else ".xlsm"
     else:
         out_ext = WORD_EXT_OUT if f.family == "word" else EXCEL_EXT_OUT
     target = _reserve_target(path, out_ext, lock_dir)
-
     if dry_run:
         log(f"{rel}: [dry-run] sẽ xử lý ({f.kind}) -> {os.path.basename(target)}")
         _release_target_lock(target, lock_dir)
         return
-
     try:
-        # .doc/.xls nhị phân hoặc .xls định dạng cũ: convert qua Word/Excel (macro disabled)
         if f.kind == "legacy":
-            is_excel = (f.family == "excel")
-            # COM ghi ra file tạm cùng thư mục rồi mới thay vào đích
+            is_excel = f.family == "excel"
             d = os.path.dirname(hp(target)) or "."
             suffix = ".xlsx" if is_excel else ".docx"
             prefix = ".docr_x_" if is_excel else ".docr_w_"
@@ -3120,16 +3360,22 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
                 log(f"{rel}: convert {f.ext} thất bại - {err}", "err")
                 _release_target_lock(target, lock_dir)
                 return
-            # COM có thể để lại macro nếu nguồn là OOXML đổi đuôi -> hậu kiểm gỡ sót
             try:
                 with open(hp(tmp_dst), "rb") as fh:
                     raw = fh.read()
                 if raw[:4] == b"PK\x03\x04":
                     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                        if any(n.lower().startswith(DROP_PART_PREFIX) for n in zf.namelist()):
+                        if any(
+                            n.lower().startswith(DROP_PART_PREFIX)
+                            for n in zf.namelist()
+                        ):
                             st = BuildStats()
-                            _write_atomic(tmp_dst, build_clean_package(
-                                raw, st, family=f.family, main_part=f.main_part))
+                            _write_atomic(
+                                tmp_dst,
+                                build_clean_package(
+                                    raw, st, family=f.family, main_part=f.main_part
+                                ),
+                            )
             except Exception as e:
                 log(f"{rel}: hậu kiểm {suffix.lstrip('.')} lỗi — {e}", "warn")
             if backup:
@@ -3142,25 +3388,29 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
                 os.remove(hp(path))
             stats.add("converted")
             app_label = engine or ("Excel" if is_excel else "Word")
-            log(f"{rel}: {f.ext} -> {os.path.basename(target)} ({app_label}, macro disabled)", "ok")
+            log(
+                f"{rel}: {f.ext} -> {os.path.basename(target)} ({app_label}, macro disabled)",
+                "ok",
+            )
             okv, probs = validate_package(target)
             if not okv:
                 stats.add("failed")
                 log(f"    kiểm tra sau convert: {', '.join(probs)}", "warn")
             _release_target_lock(target, lock_dir)
             return
-
-        # package OOXML
         with open(hp(path), "rb") as fh:
             raw = fh.read()
         st = BuildStats()
         clean_vba = None
         vba_part_name = None
         if keep_macros:
-            vba_part_name = "word/vbaProject.bin" if f.family == "word" else "xl/vbaProject.bin"
+            vba_part_name = (
+                "word/vbaProject.bin" if f.family == "word" else "xl/vbaProject.bin"
+            )
             with zipfile.ZipFile(io.BytesIO(raw)) as zf:
                 actual = next(
-                    (n for n in zf.namelist() if n.lower() == vba_part_name.lower()), None
+                    (n for n in zf.namelist() if n.lower() == vba_part_name.lower()),
+                    None,
                 )
                 if not actual:
                     raise ValueError("không tìm thấy vbaProject.bin để giữ macro")
@@ -3169,10 +3419,12 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
                     clean_vba = vinfo["clean"]
                 elif vinfo.get("m0yv"):
                     raise ValueError(
-                        "không làm sạch được VBA m0yv: %s" % (vinfo.get("error") or "lỗi không rõ")
+                        "không làm sạch được VBA m0yv: %s"
+                        % (vinfo.get("error") or "lỗi không rõ")
                     )
         new = build_clean_package(
-            raw, st,
+            raw,
+            st,
             family=f.family,
             main_part=f.main_part,
             keep_macros=keep_macros,
@@ -3184,11 +3436,13 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
         expected_ct = (
             (CT_DOCM if f.family == "word" else CT_XLSM)
             if keep_macros
-            else (CT_DOCX if f.family == "word" else CT_XLSX)
+            else CT_DOCX
+            if f.family == "word"
+            else CT_XLSX
         )
         okv, probs = validate_package_data(
             new,
-            family=f.family,
+            _family=f.family,
             main_part=f.main_part,
             expected_main_ct=expected_ct,
             keep_vba=keep_macros,
@@ -3202,24 +3456,35 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
         if os.path.normcase(target) != os.path.normcase(path):
             ensure_writable(path)
             os.remove(hp(path))
-
-        detail = f"{'; '.join(st.dropped[:4])}{'...' if len(st.dropped) > 4 else ''}"
+        detail = f"{'; '.join(st.dropped[:4])}{('...' if len(st.dropped) > 4 else '')}"
         if keep_macros:
             stats.add("repaired")
-            where = "tại chỗ" if os.path.normcase(target) == os.path.normcase(path) else "-> " + os.path.basename(target)
-            log(f"{rel}: sửa m0yv, GIỮ VBA/macro thật {where}"
-                f"{f' ({detail})' if detail else ''}", "ok")
+            where = (
+                "tại chỗ"
+                if os.path.normcase(target) == os.path.normcase(path)
+                else f"-> {os.path.basename(target)}"
+            )
+            log(
+                f"{rel}: sửa m0yv, GIỮ VBA/macro thật {where}{(f' ({detail})' if detail else '')}",
+                "ok",
+            )
         elif f.family == "excel":
             stats.add("renamed")
-            why = ("bỏ toàn bộ macro m0yv"
-                   if (f.m0yv or f.payload_parts or f.customui_parts)
-                   else "chuẩn hoá OOXML")
-            log(f"{rel}: {f.ext} -> {os.path.basename(target)} ({why})"
-                f"{f' ({detail})' if detail else ''}", "ok")
+            why = (
+                "bỏ toàn bộ macro m0yv"
+                if f.m0yv or f.payload_parts or f.customui_parts
+                else "chuẩn hoá OOXML"
+            )
+            log(
+                f"{rel}: {f.ext} -> {os.path.basename(target)} ({why}){(f' ({detail})' if detail else '')}",
+                "ok",
+            )
         elif f.ext != WORD_EXT_OUT:
             stats.add("renamed")
-            log(f"{rel}: {f.ext} -> {os.path.basename(target)}"
-                f"{f' ({detail})' if detail else ''}", "ok")
+            log(
+                f"{rel}: {f.ext} -> {os.path.basename(target)}{(f' ({detail})' if detail else '')}",
+                "ok",
+            )
         else:
             stats.add("repaired")
             log(f"{rel}: sửa docm-đổi-đuôi tại chỗ ({detail})", "ok")
@@ -3234,19 +3499,15 @@ def process_file(path: str, root: str, *, backup: bool, qdir: str,
     _release_target_lock(target, lock_dir)
 
 
-# --------------------------------------------------------------------------- #
-# quét folder
-# --------------------------------------------------------------------------- #
-def list_all_drives() -> List[str]:
-    """Trả các ổ đĩa local cố định (3) và removable (2), dạng 'C:\\'."""
+def list_all_drives() -> list[str]:
     if os.name != "nt":
         return []
     try:
         k32 = ctypes.windll.kernel32
         mask = k32.GetLogicalDrives()
-        out: List[str] = []
+        out: list[str] = []
         for i in range(26):
-            if not (mask & (1 << i)):
+            if not mask & 1 << i:
                 continue
             root = f"{chr(65 + i)}:\\"
             try:
@@ -3266,7 +3527,7 @@ def iter_files(root: str, exclude_dirs: Iterable[str] = ()) -> Iterable[str]:
     if os.path.isfile(root):
         fn = os.path.basename(root)
         ext = os.path.splitext(fn)[1].lower()
-        if ext in OFFICE_EXT_IN and not fn.startswith("~$"):
+        if ext in OFFICE_EXT_IN and (not fn.startswith("~$")):
             yield root
         return
     excluded = set()
@@ -3282,7 +3543,9 @@ def iter_files(root: str, exclude_dirs: Iterable[str] = ()) -> Iterable[str]:
         for d in dirnames:
             if d.lower() == QUARANTINE_NAME:
                 continue
-            full = os.path.normcase(os.path.realpath(os.path.abspath(os.path.join(dirpath, d))))
+            full = os.path.normcase(
+                os.path.realpath(os.path.abspath(os.path.join(dirpath, d)))
+            )
             if full in excluded:
                 continue
             kept.append(d)
@@ -3296,12 +3559,20 @@ def iter_files(root: str, exclude_dirs: Iterable[str] = ()) -> Iterable[str]:
             yield os.path.join(dirpath, fn)
 
 
-_STAT_FIELDS = ("scanned", "repaired", "renamed", "converted", "clean", "failed", "skipped")
+_STAT_FIELDS = (
+    "scanned",
+    "repaired",
+    "renamed",
+    "converted",
+    "clean",
+    "failed",
+    "skipped",
+)
 
 
-def _release_target_lock(target: str, lock_dir: Optional[str]) -> None:
+def _release_target_lock(target: str, lock_dir: str | None) -> None:
     if lock_dir:
-        digest = hashlib.sha1(
+        digest = hashlib.sha256(
             os.path.normcase(target).encode("utf-8", "surrogatepass")
         ).hexdigest()
         try:
@@ -3318,12 +3589,26 @@ def _default_workers() -> int:
     return max(1, min(4, cpu))
 
 
-def _process_file_safe(path: str, root: str, backup: bool, qdir: str,
-                       log: Log, stats: Stats,
-                       lock_dir: Optional[str] = None) -> None:
+def _process_file_safe(
+    path: str,
+    root: str,
+    backup: bool,
+    qdir: str,
+    log: Log,
+    stats: Stats,
+    lock_dir: str | None = None,
+) -> None:
     try:
-        process_file(path, root, backup=backup, qdir=qdir,
-                     log=log, stats=stats, dry_run=False, lock_dir=lock_dir)
+        process_file(
+            path,
+            root,
+            backup=backup,
+            qdir=qdir,
+            log=log,
+            stats=stats,
+            dry_run=False,
+            lock_dir=lock_dir,
+        )
     except Exception as e:
         stats.add("failed")
         try:
@@ -3351,11 +3636,20 @@ def _apply_worker_result(lines, counts, log: Log, stats: Stats) -> None:
         log(line)
 
 
-def _run_job_pool(ex, files, base_dir: str, backup: bool, qdir: str,
-                  lock_dir: Optional[str], log: Log, stats: Stats,
-                  completed: set, workers: int) -> None:
+def _run_job_pool(
+    ex,
+    files,
+    base_dir: str,
+    backup: bool,
+    qdir: str,
+    lock_dir: str | None,
+    log: Log,
+    stats: Stats,
+    completed: set,
+    workers: int,
+) -> None:
     it = iter(files)
-    pending = {}
+    pending: dict[concurrent.futures.Future, str] = {}
     max_pending = max(4, workers * 4)
 
     def fill() -> None:
@@ -3382,13 +3676,12 @@ def _run_job_pool(ex, files, base_dir: str, backup: bool, qdir: str,
         fill()
 
 
-def scan_roots(roots: List[str], *, backup: bool, qdir: Optional[str],
-               log: Log) -> Stats:
+def scan_roots(roots: list[str], *, backup: bool, qdir: str | None, log: Log) -> Stats:
     stats = Stats()
-    q_abs = os.path.abspath(hp(qdir)) if (backup and qdir) else None
+    q_abs = os.path.abspath(hp(qdir)) if backup and qdir else None
     workers = _default_workers()
     seen = set()
-    jobs: List[Tuple[str, str, List[str]]] = []
+    jobs: list[tuple[str, str, list[str]]] = []
     for root in roots:
         root = hp(root)
         if not os.path.exists(root):
@@ -3405,8 +3698,8 @@ def scan_roots(roots: List[str], *, backup: bool, qdir: Optional[str],
                 stats.add("failed")
                 continue
         log(f"=== {base_dir}")
-        files: List[str] = []
-        for p in iter_files(root, [q] if (backup and q) else []):
+        files: list[str] = []
+        for p in iter_files(root, [q] if backup and q else []):
             key = os.path.normcase(os.path.abspath(p))
             if key in seen:
                 continue
@@ -3415,20 +3708,18 @@ def scan_roots(roots: List[str], *, backup: bool, qdir: Optional[str],
         log(f"    {len(files)} file .docx/.docm/.doc/.xlsm/.xls")
         if files:
             jobs.append((base_dir, q, files))
-
-    total = sum(len(files) for _, _, files in jobs)
-    lock_dir: Optional[str] = None
+    total = sum((len(files) for _, _, files in jobs))
+    lock_dir: str | None = None
     try:
         lock_dir = tempfile.mkdtemp(prefix="omr_locks_")
     except Exception:
         lock_dir = None
     pool = None
     try:
-        if total >= 8 and workers > 1 and lock_dir is not None:
+        if total >= 8 and workers > 1 and (lock_dir is not None):
             try:
                 pool = concurrent.futures.ProcessPoolExecutor(
-                    max_workers=workers,
-                    mp_context=multiprocessing.get_context("spawn"),
+                    max_workers=workers, mp_context=multiprocessing.get_context("spawn")
                 )
             except Exception as e:
                 log(f"không tạo được pool đa tiến trình ({e}) - chạy tuần tự", "warn")
@@ -3436,13 +3727,26 @@ def scan_roots(roots: List[str], *, backup: bool, qdir: Optional[str],
         for base_dir, q, files in jobs:
             remaining = files
             if pool is not None:
-                completed = set()
+                completed: set[str] = set()
                 try:
-                    _run_job_pool(pool, files, base_dir, backup, q, lock_dir,
-                                  log, stats, completed, workers)
+                    _run_job_pool(
+                        pool,
+                        files,
+                        base_dir,
+                        backup,
+                        q,
+                        lock_dir,
+                        log,
+                        stats,
+                        completed,
+                        workers,
+                    )
                     continue
                 except Exception as e:
-                    log(f"đa tiến trình lỗi ({type(e).__name__}: {e}) - chuyển tuần tự", "warn")
+                    log(
+                        f"đa tiến trình lỗi ({type(e).__name__}: {e}) - chuyển tuần tự",
+                        "warn",
+                    )
                     try:
                         pool.shutdown(wait=True, cancel_futures=True)
                     except Exception:
@@ -3466,14 +3770,7 @@ def scan_roots(roots: List[str], *, backup: bool, qdir: Optional[str],
     return stats
 
 
-# --------------------------------------------------------------------------- #
-# main
-# --------------------------------------------------------------------------- #
 def _hide_own_console_window() -> None:
-    """Ẩn cửa sổ console nếu tiến trình tự tạo console riêng (mở trực tiếp/double-click).
-
-    Khi chạy trong PowerShell/CMD, console đang thuộc tiến trình cha nên không đụng tới.
-    """
     if os.name != "nt":
         return
     try:
@@ -3485,27 +3782,35 @@ def _hide_own_console_window() -> None:
         hwnd = k32.GetConsoleWindow()
         if not hwnd:
             return
-        k32.GetConsoleProcessList.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+        k32.GetConsoleProcessList.argtypes = [
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.DWORD,
+        ]
         k32.GetConsoleProcessList.restype = wintypes.DWORD
         arr = (wintypes.DWORD * 8)()
         count = k32.GetConsoleProcessList(arr, 8)
         if count <= 1:
-            u32.ShowWindow(hwnd, 0)  # SW_HIDE
+            u32.ShowWindow(hwnd, 0)
     except Exception:
         return
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     _hide_own_console_window()
     for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
-
+        if isinstance(stream, io.TextIOWrapper):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(
-        description="Chuyển .docm/.doc -> .docx và xử lý m0yv trong .docx/.docm/.xlsm (giữ VBA thật nếu có)")
-    ap.add_argument("paths", nargs="*", help="folder hoặc file cần xử lý (không truyền: quét toàn bộ ổ đĩa)")
+        description="Chuyển .docm/.doc -> .docx và xử lý m0yv trong .docx/.docm/.xlsm (giữ VBA thật nếu có)"
+    )
+    ap.add_argument(
+        "paths",
+        nargs="*",
+        help="folder hoặc file cần xử lý (không truyền: quét toàn bộ ổ đĩa)",
+    )
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
     ap.add_argument(
         "--quarantine",
@@ -3514,8 +3819,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="backup bản gốc vào thư mục DIR trước khi sửa (không truyền: không backup)",
     )
     args = ap.parse_args(argv)
-
-    if args.quarantine is not None and not args.quarantine.strip():
+    if args.quarantine is not None and (not args.quarantine.strip()):
         ap.error("--quarantine cần đường dẫn thư mục")
     paths = list(args.paths)
     log = Log()
@@ -3525,12 +3829,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("[x] Không tìm thấy ổ đĩa nào để quét.", file=sys.stderr)
             return 2
         log(f"[i] Không truyền đường dẫn — quét toàn bộ ổ: {', '.join(paths)}")
-
     st = scan_roots(
-        paths,
-        backup=args.quarantine is not None,
-        qdir=args.quarantine,
-        log=log,
+        paths, backup=args.quarantine is not None, qdir=args.quarantine, log=log
     )
     return 0 if st.failed == 0 else 1
 

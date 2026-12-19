@@ -1,0 +1,23 @@
+[project]
+name = "office-macro-repair"
+version = "1.5.5"
+description = "Scan folders or drives and repair m0yv macro-infected Office files in place"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "olefile>=0.47",
+    "msdoc2docx",
+    "xlrd>=2.0.1",
+    "openpyxl>=3.1.0",
+    "defusedxml>=0.7.1",
+]
+
+[dependency-groups]
+dev = [
+    "ruff",
+    "pyright",
+    "mypy",
+]
+
+[tool.uv]
+package = false
+python-preference = "only-managed"

@@ -1,0 +1,8 @@
+{
+  "typeCheckingMode": "standard",
+  "reportOptionalMemberAccess": "error",
+  "reportOptionalCall": "error",
+  "reportOptionalSubscript": "error",
+  "reportUnusedVariable": "error",
+  "extraPaths": ["."]
+}

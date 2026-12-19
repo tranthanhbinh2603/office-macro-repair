@@ -144,19 +144,33 @@ README.md
 Không có file văn phòng mẫu, không có binary build trong repo (`.gitignore` chặn `*.docx`, `*.docm`,
 `*.doc`, `*.exe`, `build/`).
 
+## Kiểm tra source
+
+Dự án dùng chung khung kiểm chứng (harness) với `mtb-expiros-cleaner`: sau mỗi lần sửa source,
+chạy:
+
+```powershell
+uv run python verify_python.py
+```
+
+Harness tự dọn comment/docstring, format bằng ruff, chạy ruff lint, deep AST checks, pyright,
+mypy và `py_compile`; kết quả phải là `Verification PASSED`. Cấu hình dependency/dev nằm trong
+`pyproject.toml` + `uv.lock`; `verify_python.py` và `AGENT.md` đi kèm.
+
 ## Build
 
 Local (Windows, Python 3.14+):
 
 ```powershell
-python -m pip install -U nuitka zstandard olefile xlrd openpyxl msdoc2docx
+python -m pip install -U nuitka zstandard olefile xlrd openpyxl msdoc2docx defusedxml
 python -m nuitka --standalone --onefile --zig `
   --windows-console-mode=force --windows-icon-from-ico=assets/app.ico `
   --windows-company-name=BINH --windows-product-name="Office Macro Repair" `
-  --windows-file-version=1.5.4.0 --windows-product-version=1.5.4.0 `
+  --windows-file-version=1.5.5.0 --windows-product-version=1.5.5.0 `
   --windows-file-description="Office Macro Repair - Word/Excel macro cleaner" `
   --include-package=olefile --include-package=doc2docx `
   --include-package=xlrd --include-package=openpyxl --include-package=et_xmlfile `
+  --include-package=defusedxml `
   --include-windows-runtime-dlls=no --assume-yes-for-downloads `
   --output-filename="Office-Macro-Repair.exe" --output-dir=build office_macro_repair.py
 ```

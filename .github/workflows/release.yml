@@ -48,7 +48,7 @@ jobs:
       - name: Cài Nuitka
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "nuitka>=4.0" zstandard olefile xlrd openpyxl msdoc2docx
+          python -m pip install "nuitka>=4.0" zstandard olefile xlrd openpyxl msdoc2docx defusedxml
 
       - name: Smoke test trên source (dựng file docm-đổi-đuôi giả rồi sửa lại)
         shell: python
@@ -220,6 +220,7 @@ jobs:
             --include-package=xlrd `
             --include-package=openpyxl `
             --include-package=et_xmlfile `
+            --include-package=defusedxml `
             --include-windows-runtime-dlls=no `
             --assume-yes-for-downloads `
             --output-filename="${{ env.EXE_NAME }}" `
