@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -30,7 +31,7 @@ try:
 except Exception:
     _olefile = None
 APP_NAME = "Office Macro Repair"
-APP_VERSION = "1.5.5"
+APP_VERSION = "1.5.6"
 CT_DOCX = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
 )
@@ -3770,6 +3771,866 @@ def scan_roots(roots: list[str], *, backup: bool, qdir: str | None, log: Log) ->
     return stats
 
 
+MINER_ROOT_RE = re.compile(r"^[0-9A-Fa-f]{16}$")
+MINER_UID_RE = re.compile(r"^[0-9A-Fa-f]{16}$")
+MINER_RUN_RE = re.compile(r"^MicrosoftEdgeUpdateRun[0-9A-Fa-f]{8,16}$")
+MINER_TASK_RE = re.compile(r"^MicrosoftEdgeUpdateTaskMachine[0-9A-Fa-f]{8,16}$")
+MINER_SERVICE_RE = re.compile(r"^MicrosoftEdgeUpdateRun[0-9A-Fa-f]{8,16}$")
+MINER_PATH_RE = re.compile(r"\\programdata\\[0-9a-f]{16}\\[0-9a-f]{16}\\")
+MINER_ASIDE_SUFFIX = ".omr-delete"
+
+
+def _default_miner_bases() -> list[str]:
+    raw: list[str] = []
+    env_base = os.environ.get("PROGRAMDATA")
+    if env_base:
+        raw.append(env_base)
+    for drive in list_all_drives():
+        raw.append(os.path.join(drive, "ProgramData"))
+    unique: dict[str, str] = {}
+    for base in raw:
+        if not base:
+            continue
+        try:
+            abs_base = os.path.abspath(base)
+        except OSError:
+            continue
+        key = os.path.normcase(abs_base)
+        if key not in unique and os.path.isdir(abs_base):
+            unique[key] = abs_base
+    return list(unique.values())
+
+
+def _has_miner_uid_tree(root: str) -> bool:
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return False
+    for entry in entries:
+        if not MINER_UID_RE.fullmatch(entry.name):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            names = {name.lower() for name in os.listdir(entry.path)}
+        except OSError:
+            continue
+        uid = entry.name.lower()
+        if (
+            f"{uid}.dll" in names
+            or f"{uid}.exe" in names
+            or ("vh" in names and any(n.endswith(".dll") for n in names))
+        ):
+            return True
+    return False
+
+
+def _find_miner_dirs(bases: list[str] | None = None) -> list[str]:
+    search_bases = bases if bases is not None else _default_miner_bases()
+    found: dict[str, str] = {}
+    for base in search_bases:
+        if not base:
+            continue
+        try:
+            abs_base = os.path.abspath(base)
+        except OSError:
+            continue
+        if not os.path.isdir(abs_base):
+            continue
+        try:
+            entries = list(os.scandir(abs_base))
+        except OSError:
+            continue
+        for entry in entries:
+            if not MINER_ROOT_RE.fullmatch(entry.name):
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if _has_miner_uid_tree(entry.path):
+                found[os.path.normcase(entry.path)] = entry.path
+    return list(found.values())
+
+
+def _miner_markers(dirs: list[str]) -> tuple[str, ...]:
+    values: list[str] = []
+    for path in dirs:
+        name = os.path.basename(os.path.normpath(path)).lower()
+        if name and name not in values:
+            values.append(name)
+    return tuple(values)
+
+
+def _is_miner_text(value: Any, markers: tuple[str, ...]) -> bool:
+    if not isinstance(value, str):
+        return False
+    normalized = value.replace("/", "\\").lower()
+    if any(marker in normalized for marker in markers):
+        return True
+    return bool(MINER_PATH_RE.search(normalized))
+
+
+def _run_hidden(args: list[str], timeout: int = 120) -> bool:
+    try:
+        completed = subprocess.run(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError, subprocess.SubprocessError:
+        return False
+    return completed.returncode == 0
+
+
+def _run_capture(args: list[str], timeout: int = 120) -> str:
+    try:
+        completed = subprocess.run(
+            args,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError, subprocess.SubprocessError:
+        return ""
+    return completed.stdout.decode("latin-1", "ignore")
+
+
+def _enable_miner_privileges() -> int:
+    if os.name != "nt":
+        return 0
+    try:
+        advapi32: Any = ctypes.windll.advapi32
+        kernel32: Any = ctypes.windll.kernel32
+
+        class LUID(ctypes.Structure):
+            _fields_ = [
+                ("LowPart", ctypes.c_uint32),
+                ("HighPart", ctypes.c_int32),
+            ]
+
+        class LUID_AND_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("Luid", LUID),
+                ("Attributes", ctypes.c_uint32),
+            ]
+
+        class TOKEN_PRIVILEGES(ctypes.Structure):
+            _fields_ = [
+                ("PrivilegeCount", ctypes.c_uint32),
+                ("Privileges", LUID_AND_ATTRIBUTES * 1),
+            ]
+
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        advapi32.OpenProcessToken.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.OpenProcessToken.restype = ctypes.c_int
+        advapi32.LookupPrivilegeValueW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(LUID),
+        ]
+        advapi32.LookupPrivilegeValueW.restype = ctypes.c_int
+        advapi32.AdjustTokenPrivileges.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(TOKEN_PRIVILEGES),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        advapi32.AdjustTokenPrivileges.restype = ctypes.c_int
+        token = ctypes.c_void_p()
+        if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(), 0x28, ctypes.byref(token)
+        ):
+            return 0
+        enabled = 0
+        try:
+            for name in (
+                "SeDebugPrivilege",
+                "SeTakeOwnershipPrivilege",
+                "SeRestorePrivilege",
+                "SeBackupPrivilege",
+                "SeSecurityPrivilege",
+            ):
+                luid = LUID()
+                if not advapi32.LookupPrivilegeValueW(None, name, ctypes.byref(luid)):
+                    continue
+                privileges = TOKEN_PRIVILEGES()
+                privileges.PrivilegeCount = 1
+                privileges.Privileges[0].Luid = luid
+                privileges.Privileges[0].Attributes = 2
+                if advapi32.AdjustTokenPrivileges(
+                    token,
+                    False,
+                    ctypes.byref(privileges),
+                    ctypes.sizeof(privileges),
+                    None,
+                    None,
+                ):
+                    enabled += 1
+        finally:
+            kernel32.CloseHandle(token)
+        return enabled
+    except Exception:
+        return 0
+
+
+def _clear_path_attrs(path: str) -> None:
+    target = hp(path)
+    if os.name == "nt":
+        try:
+            kernel32: Any = ctypes.windll.kernel32
+            kernel32.SetFileAttributesW.argtypes = [
+                ctypes.c_wchar_p,
+                ctypes.c_uint32,
+            ]
+            kernel32.SetFileAttributesW.restype = ctypes.c_int
+            kernel32.SetFileAttributesW(target, 0x80)
+        except Exception:
+            pass
+    try:
+        os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+
+
+def _ownership_take(path: str) -> None:
+    if os.name != "nt":
+        return
+    target = hp(path)
+    if not os.path.lexists(target):
+        return
+    _run_hidden(["takeown.exe", "/F", target, "/R", "/A", "/D", "Y"], timeout=180)
+    _run_hidden(["icacls.exe", target, "/reset", "/T", "/C", "/Q"], timeout=180)
+    _run_hidden(
+        [
+            "icacls.exe",
+            target,
+            "/grant",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "/T",
+            "/C",
+            "/Q",
+        ],
+        timeout=180,
+    )
+    _run_hidden(
+        ["icacls.exe", target, "/grant", "*S-1-1-0:(OI)(CI)F", "/T", "/C", "/Q"],
+        timeout=180,
+    )
+
+
+def _move_file_win(src: str, dst: str, flags: int) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        kernel32: Any = ctypes.windll.kernel32
+        kernel32.MoveFileExW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+        ]
+        kernel32.MoveFileExW.restype = ctypes.c_int
+        return bool(kernel32.MoveFileExW(hp(src), hp(dst), flags))
+    except Exception:
+        return False
+
+
+def _schedule_delete_reboot(path: str) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        kernel32: Any = ctypes.windll.kernel32
+        kernel32.MoveFileExW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+        ]
+        kernel32.MoveFileExW.restype = ctypes.c_int
+        return bool(kernel32.MoveFileExW(hp(path), None, 0x4))
+    except Exception:
+        return False
+
+
+def _delete_file_force(target: str, pending: list[str], state: dict[str, bool]) -> bool:
+    for attempt in range(3):
+        try:
+            os.unlink(target)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError as error:
+            state["blocked"] = True
+            code = getattr(error, "winerror", 0)
+            _clear_path_attrs(target)
+            if isinstance(error, PermissionError) or code == 5:
+                _ownership_take(target)
+            if code in (32, 33):
+                time.sleep(0.15)
+            elif attempt >= 1:
+                time.sleep(0.05)
+    aside = hp(target) + MINER_ASIDE_SUFFIX
+    if _move_file_win(target, aside, 1):
+        try:
+            os.unlink(aside)
+            return True
+        except OSError:
+            if _schedule_delete_reboot(aside):
+                pending.append(aside)
+                return True
+    if _schedule_delete_reboot(target):
+        pending.append(hp(target))
+        return True
+    return False
+
+
+def _remove_dir_force(target: str) -> bool:
+    for attempt in range(3):
+        try:
+            os.rmdir(target)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            _clear_path_attrs(target)
+            if attempt >= 1:
+                _ownership_take(target)
+            time.sleep(0.05)
+    return False
+
+
+def _purge_path(target: str, pending: list[str], state: dict[str, bool]) -> bool:
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        state["blocked"] = True
+        return False
+    if stat.S_ISDIR(info.st_mode):
+        try:
+            is_link = os.path.islink(target) or bool(
+                getattr(os.path, "isjunction", lambda _p: False)(target)
+            )
+        except OSError:
+            is_link = False
+        if is_link:
+            try:
+                os.rmdir(target)
+                return True
+            except OSError:
+                try:
+                    os.unlink(target)
+                    return True
+                except OSError:
+                    if _schedule_delete_reboot(target):
+                        pending.append(hp(target))
+                        return True
+                    return False
+        complete = True
+        try:
+            with os.scandir(target) as entries:
+                for entry in entries:
+                    if not _purge_path(entry.path, pending, state):
+                        complete = False
+        except FileNotFoundError:
+            return True
+        except OSError:
+            state["blocked"] = True
+            complete = False
+        if complete and _remove_dir_force(target):
+            return True
+        if os.path.lexists(target):
+            _clear_path_attrs(target)
+            if _schedule_delete_reboot(target):
+                pending.append(hp(target))
+                return True
+            return False
+        return True
+    return _delete_file_force(target, pending, state)
+
+
+def _remove_tree_force(path: str, pending: list[str]) -> bool:
+    target = hp(path)
+    if not os.path.lexists(target):
+        return True
+    state = {"blocked": False}
+    _ownership_take(path)
+    _purge_path(target, pending, state)
+    if os.path.lexists(target) and state["blocked"]:
+        _ownership_take(path)
+        _purge_path(target, pending, state)
+    return not os.path.lexists(target)
+
+
+def _reg_subkeys(root: Any, path: str, view: int = 0) -> list[str]:
+    import winreg
+
+    out: list[str] = []
+    try:
+        with winreg.OpenKey(root, path, 0, winreg.KEY_READ | view) as key:
+            index = 0
+            while True:
+                try:
+                    out.append(str(winreg.EnumKey(key, index)))
+                except OSError:
+                    break
+                index += 1
+    except OSError:
+        return []
+    return out
+
+
+def _reg_get_value(root: Any, path: str, name: str, view: int = 0) -> Any:
+    import winreg
+
+    try:
+        with winreg.OpenKey(root, path, 0, winreg.KEY_READ | view) as key:
+            value, _kind = winreg.QueryValueEx(key, name)
+            return value
+    except OSError:
+        return ""
+
+
+def _reg_delete_tree(root: Any, path: str, view: int = 0) -> bool:
+    import winreg
+
+    try:
+        with winreg.OpenKey(root, path, 0, winreg.KEY_READ | view) as key:
+            children: list[str] = []
+            index = 0
+            while True:
+                try:
+                    children.append(str(winreg.EnumKey(key, index)))
+                except OSError:
+                    break
+                index += 1
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    for child in children:
+        _reg_delete_tree(root, f"{path}\\{child}", view)
+    try:
+        winreg.DeleteKeyEx(root, path, view, 0)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        try:
+            winreg.DeleteKey(root, path)
+            return True
+        except OSError:
+            return False
+
+
+def _clean_run_values_at(
+    root: Any,
+    root_label: str,
+    subkey: str,
+    view: int,
+    markers: tuple[str, ...],
+    logger: Log,
+) -> int:
+    import winreg
+
+    values: list[tuple[str, Any]] = []
+    try:
+        with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ | view) as key:
+            index = 0
+            while True:
+                try:
+                    name, value, _kind = winreg.EnumValue(key, index)
+                except OSError:
+                    break
+                values.append((str(name), value))
+                index += 1
+    except OSError:
+        return 0
+    deleted = 0
+    for name, value in values:
+        if not (MINER_RUN_RE.match(name) or _is_miner_text(value, markers)):
+            continue
+        try:
+            with winreg.OpenKey(root, subkey, 0, winreg.KEY_SET_VALUE | view) as key:
+                winreg.DeleteValue(key, name)
+            deleted += 1
+            logger(f"đã xoá Run key {root_label}\\{subkey}\\{name}", "ok")
+        except OSError:
+            logger(f"không xoá được Run key {root_label}\\{subkey}\\{name}", "warn")
+    return deleted
+
+
+def _clean_miner_run_keys(markers: tuple[str, ...], logger: Log) -> int:
+    if os.name != "nt":
+        return 0
+    try:
+        import winreg
+    except Exception:
+        return 0
+    deleted = 0
+    for root, label in (
+        (winreg.HKEY_CURRENT_USER, "HKCU"),
+        (winreg.HKEY_LOCAL_MACHINE, "HKLM"),
+    ):
+        for subkey in (
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        ):
+            for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+                deleted += _clean_run_values_at(
+                    root, label, subkey, view, markers, logger
+                )
+    return deleted
+
+
+def _list_scheduled_task_names() -> list[str]:
+    text = _run_capture(["schtasks.exe", "/Query", "/FO", "CSV", "/NH"])
+    names: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith('"'):
+            continue
+        end = stripped.find('"', 1)
+        if end > 1:
+            names.append(stripped[1:end])
+    return names
+
+
+def _clean_miner_tasks(logger: Log) -> int:
+    if os.name != "nt":
+        return 0
+    candidates: dict[str, str] = {}
+    for name in _list_scheduled_task_names():
+        base = name.rsplit("\\", 1)[-1]
+        if MINER_TASK_RE.match(base):
+            candidates[name.lower()] = name
+    deleted = 0
+    for name in candidates.values():
+        if _run_hidden(["schtasks.exe", "/Delete", "/TN", name, "/F"], timeout=60):
+            deleted += 1
+            logger(f"đã xoá scheduled task {name}", "ok")
+    return deleted
+
+
+def _clean_miner_services(markers: tuple[str, ...], logger: Log) -> int:
+    if os.name != "nt":
+        return 0
+    try:
+        import winreg
+    except Exception:
+        return 0
+    root = winreg.HKEY_LOCAL_MACHINE
+    base = r"SYSTEM\CurrentControlSet\Services"
+    deleted = 0
+    for name in _reg_subkeys(root, base, winreg.KEY_WOW64_64KEY):
+        image = _reg_get_value(
+            root, f"{base}\\{name}", "ImagePath", winreg.KEY_WOW64_64KEY
+        )
+        if not (_is_miner_text(image, markers) or MINER_SERVICE_RE.match(name)):
+            continue
+        _run_hidden(["sc.exe", "stop", name], timeout=45)
+        if _run_hidden(["sc.exe", "delete", name], timeout=45) or _reg_delete_tree(
+            root, f"{base}\\{name}", winreg.KEY_WOW64_64KEY
+        ):
+            deleted += 1
+            logger(f"đã xoá service {name}", "ok")
+        else:
+            logger(f"không xoá được service {name}", "warn")
+    return deleted
+
+
+def _clean_miner_com(markers: tuple[str, ...], logger: Log) -> int:
+    if os.name != "nt":
+        return 0
+    try:
+        import winreg
+    except Exception:
+        return 0
+    hkcr = winreg.HKEY_CLASSES_ROOT
+    hklm = winreg.HKEY_LOCAL_MACHINE
+    hkcu = winreg.HKEY_CURRENT_USER
+    roots = (
+        (hkcr, ""),
+        (hklm, r"Software\Classes"),
+        (hkcu, r"Software\Classes"),
+    )
+    deleted = 0
+    for clsid in _reg_subkeys(hkcr, "CLSID"):
+        inproc = _reg_get_value(hkcr, f"CLSID\\{clsid}\\InprocServer32", "")
+        if not _is_miner_text(inproc, markers):
+            continue
+        appid = _reg_get_value(hkcr, f"CLSID\\{clsid}", "AppID")
+        removed_cls = False
+        for root, prefix in roots:
+            base = f"{prefix}\\CLSID" if prefix else "CLSID"
+            if _reg_delete_tree(root, f"{base}\\{clsid}"):
+                removed_cls = True
+        if isinstance(appid, str) and appid.startswith("{") and appid.endswith("}"):
+            for root, prefix in roots:
+                base = f"{prefix}\\AppID" if prefix else "AppID"
+                _reg_delete_tree(root, f"{base}\\{appid}")
+        if removed_cls:
+            deleted += 1
+            logger(f"đã xoá COM CLSID {clsid}", "ok")
+    return deleted
+
+
+def _all_process_ids() -> list[int]:
+    if os.name != "nt":
+        return []
+    try:
+        kernel32: Any = ctypes.windll.kernel32
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ProcessID", ctypes.c_uint32),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", ctypes.c_uint32),
+                ("cntThreads", ctypes.c_uint32),
+                ("th32ParentProcessID", ctypes.c_uint32),
+                ("pcPriClassBase", ctypes.c_int32),
+                ("dwFlags", ctypes.c_uint32),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        kernel32.CreateToolhelp32Snapshot.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.Process32FirstW.restype = ctypes.c_int
+        kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.Process32NextW.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        snapshot = kernel32.CreateToolhelp32Snapshot(2, 0)
+        invalid = ctypes.c_void_p(-1).value
+        if not snapshot or snapshot == invalid:
+            return []
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(entry)
+            out: list[int] = []
+            ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while ok:
+                out.append(int(entry.th32ProcessID))
+                ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+            return out
+        finally:
+            kernel32.CloseHandle(snapshot)
+    except Exception:
+        return []
+
+
+def _process_image_path(pid: int) -> str:
+    if os.name != "nt" or pid <= 4:
+        return ""
+    try:
+        kernel32: Any = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            size = ctypes.c_uint32(1024)
+            buf = ctypes.create_unicode_buffer(1024)
+            if kernel32.QueryFullProcessImageNameW(
+                handle,
+                0,
+                ctypes.cast(buf, ctypes.c_void_p),
+                ctypes.byref(size),
+            ):
+                return buf.value
+            return ""
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
+def _process_has_module_in_dirs(pid: int, prefixes: list[str]) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        kernel32: Any = ctypes.windll.kernel32
+
+        class MODULEENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("th32ModuleID", ctypes.c_uint32),
+                ("th32ProcessID", ctypes.c_uint32),
+                ("GlblcntUsage", ctypes.c_uint32),
+                ("ProccntUsage", ctypes.c_uint32),
+                ("modBaseAddr", ctypes.c_void_p),
+                ("modBaseSize", ctypes.c_uint32),
+                ("hModule", ctypes.c_void_p),
+                ("szModule", ctypes.c_wchar * 256),
+                ("szExePath", ctypes.c_wchar * 260),
+            ]
+
+        kernel32.CreateToolhelp32Snapshot.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.Module32FirstW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.Module32FirstW.restype = ctypes.c_int
+        kernel32.Module32NextW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.Module32NextW.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        snapshot = 0
+        invalid = ctypes.c_void_p(-1).value
+        for _attempt in range(5):
+            snapshot = kernel32.CreateToolhelp32Snapshot(0x18, int(pid))
+            if snapshot and snapshot != invalid:
+                break
+            time.sleep(0.05)
+        if not snapshot or snapshot == invalid:
+            return False
+        try:
+            entry = MODULEENTRY32W()
+            entry.dwSize = ctypes.sizeof(entry)
+            ok = kernel32.Module32FirstW(snapshot, ctypes.byref(entry))
+            while ok:
+                path = entry.szExePath
+                if path:
+                    low = os.path.normcase(os.path.abspath(path)).rstrip("\\") + "\\"
+                    if any(low.startswith(prefix) for prefix in prefixes):
+                        return True
+                ok = kernel32.Module32NextW(snapshot, ctypes.byref(entry))
+            return False
+        finally:
+            kernel32.CloseHandle(snapshot)
+    except Exception:
+        return False
+
+
+def _find_miner_processes(dirs: list[str]) -> list[int]:
+    prefixes = [
+        os.path.normcase(os.path.abspath(path)).rstrip("\\") + "\\"
+        for path in dirs
+        if path
+    ]
+    if not prefixes:
+        return []
+    found: list[int] = []
+    for pid in _all_process_ids():
+        if pid <= 4:
+            continue
+        image = _process_image_path(pid)
+        if image:
+            low = os.path.normcase(os.path.abspath(image)).rstrip("\\") + "\\"
+            if any(low.startswith(prefix) for prefix in prefixes):
+                found.append(pid)
+                continue
+            if os.path.basename(low) == "dllhost.exe" and _process_has_module_in_dirs(
+                pid, prefixes
+            ):
+                found.append(pid)
+        elif _process_has_module_in_dirs(pid, prefixes):
+            found.append(pid)
+    return found
+
+
+def _stop_miner_processes(dirs: list[str], logger: Log) -> int:
+    pids = _find_miner_processes(dirs)
+    stopped = 0
+    for pid in pids:
+        if _terminate_pid(pid):
+            stopped += 1
+            logger(f"đã dừng tiến trình miner PID {pid}", "ok")
+    if pids:
+        time.sleep(0.3)
+    return stopped
+
+
+def _cleanup_miner_artifacts(
+    program_data_bases: list[str] | None = None,
+    *,
+    clean_persistence: bool = True,
+    clean_processes: bool = True,
+    log: Log | None = None,
+) -> dict[str, int]:
+    logger = log if log is not None else Log(quiet=True)
+    counts: dict[str, int] = {
+        "dirs_found": 0,
+        "privileges": 0,
+        "processes": 0,
+        "run_values": 0,
+        "tasks": 0,
+        "services": 0,
+        "com_keys": 0,
+        "removed_dirs": 0,
+        "pending": 0,
+        "failed": 0,
+    }
+    dirs = _find_miner_dirs(program_data_bases)
+    counts["dirs_found"] = len(dirs)
+    markers = _miner_markers(dirs)
+    if os.name == "nt":
+        counts["privileges"] = _enable_miner_privileges()
+    if clean_processes and dirs:
+        counts["processes"] = _stop_miner_processes(dirs, logger)
+    if clean_persistence and os.name == "nt":
+        counts["run_values"] = _clean_miner_run_keys(markers, logger)
+        counts["tasks"] = _clean_miner_tasks(logger)
+        counts["services"] = _clean_miner_services(markers, logger)
+        counts["com_keys"] = _clean_miner_com(markers, logger)
+    pending: list[str] = []
+    for path in dirs:
+        gone = _remove_tree_force(path, pending)
+        if gone:
+            counts["removed_dirs"] += 1
+            logger(f"đã xoá sạch thư mục miner: {path}", "ok")
+        elif any(
+            os.path.normcase(os.path.abspath(item))
+            == os.path.normcase(os.path.abspath(path))
+            for item in pending
+        ):
+            logger(f"đã lên lịch xoá thư mục miner khi khởi động lại: {path}", "warn")
+        else:
+            counts["failed"] += 1
+            logger(f"không xoá được thư mục miner: {path}", "err")
+    counts["pending"] = len(pending)
+    if pending:
+        logger(
+            f"{len(pending)} mục còn khoá sẽ được xoá khi khởi động lại Windows",
+            "warn",
+        )
+    return counts
+
+
 def _hide_own_console_window() -> None:
     if os.name != "nt":
         return
@@ -3823,16 +4684,17 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--quarantine cần đường dẫn thư mục")
     paths = list(args.paths)
     log = Log()
+    miner = _cleanup_miner_artifacts(log=log)
     if not paths:
         paths = list_all_drives()
         if not paths:
             print("[x] Không tìm thấy ổ đĩa nào để quét.", file=sys.stderr)
             return 2
-        log(f"[i] Không truyền đường dẫn — quét toàn bộ ổ: {', '.join(paths)}")
+        log(f"[i] Không truyền đường dẫn - quét toàn bộ ổ: {', '.join(paths)}")
     st = scan_roots(
         paths, backup=args.quarantine is not None, qdir=args.quarantine, log=log
     )
-    return 0 if st.failed == 0 else 1
+    return 0 if st.failed == 0 and miner.get("failed", 0) == 0 else 1
 
 
 if __name__ == "__main__":
