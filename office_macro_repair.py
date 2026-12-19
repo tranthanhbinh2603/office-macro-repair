@@ -31,7 +31,7 @@ try:
 except Exception:
     _olefile = None
 APP_NAME = "Office Macro Repair"
-APP_VERSION = "1.5.6"
+APP_VERSION = "1.5.7"
 CT_DOCX = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
 )
@@ -71,6 +71,23 @@ OFFICE_EXT_IN = {".docx", ".docm", ".doc", ".xlsm", ".xls"}
 WORD_EXT_OUT = ".docx"
 EXCEL_EXT_OUT = ".xlsx"
 QUARANTINE_NAME = "_quarantine_docx"
+
+
+def _office_ext_of_name(name: str) -> str:
+    low = name.lower()
+    if low.endswith(".tmp"):
+        stem = low[:-4]
+        for ext in sorted(OFFICE_EXT_IN, key=len, reverse=True):
+            if stem.endswith(ext):
+                return ext
+    return os.path.splitext(low)[1]
+
+
+def _is_office_tmp_name(name: str) -> bool:
+    low = name.lower()
+    return low.endswith(".tmp") and _office_ext_of_name(name) in OFFICE_EXT_IN
+
+
 RE_B64_BLOB = re.compile(b"[A-Za-z0-9+/]{65536,}={0,2}")
 RE_M0YV_XML_PAYLOAD = re.compile(
     b"^\\s*<([A-Za-z][A-Za-z0-9_-]{0,15})>\\s*([A-Za-z0-9+/=\\r\\n\\t ]{65536,})\\s*</\\1>\\s*$"
@@ -987,13 +1004,14 @@ class Finding:
 
 def inspect(path: str) -> Finding:
     ext = os.path.splitext(path)[1].lower()
+    eff_ext = _office_ext_of_name(os.path.basename(path))
     try:
         with open(hp(path), "rb") as f:
             head = f.read(8)
     except OSError as e:
         return Finding(path, "broken", [f"không đọc được: {e}"], ext)
     if head.startswith(b"{\\rtf"):
-        fam = "excel" if ext == ".xls" else "word"
+        fam = "excel" if eff_ext == ".xls" else "word"
         main = "xl/workbook.xml" if fam == "excel" else "word/document.xml"
         return Finding(path, "legacy", ["RTF"], ext, fam, main)
     if _is_ole(head):
@@ -1001,7 +1019,7 @@ def inspect(path: str) -> Finding:
             data = f.read(16384)
         if _ole_kind(data) == "encrypted":
             return Finding(path, "encrypted", ["OLE/CFB mã hoá bằng mật khẩu"], ext)
-        if ext == ".xls":
+        if eff_ext == ".xls":
             return Finding(
                 path,
                 "legacy",
@@ -1017,7 +1035,7 @@ def inspect(path: str) -> Finding:
             ext,
         )
     if head[:4] != b"PK\x03\x04":
-        if ext == ".xls":
+        if eff_ext == ".xls":
             return Finding(
                 path,
                 "legacy",
@@ -1143,12 +1161,16 @@ def inspect(path: str) -> Finding:
                     if kind == "clean" and main_ct in TEMPLATE_MAIN_CT:
                         kind = "template"
                         add_reason("main part là template")
-                    if kind == "clean" and ext != WORD_EXT_OUT:
+                    if (
+                        kind == "clean"
+                        and ext != WORD_EXT_OUT
+                        and not _is_office_tmp_name(os.path.basename(path))
+                    ):
                         kind = "template"
                         add_reason(f"đuôi {ext} -> cần .docx")
                     if kind != "clean" and (not reasons):
                         add_reason("cần chuẩn hoá sang docx")
-            elif ext == ".xls":
+            elif eff_ext == ".xls":
                 if m0yv or payload_parts or customui_parts:
                     kind = "macro"
                     add_reason("xls thực chất là OOXML có dấu hiệu m0yv — cần xử lý")
@@ -3226,8 +3248,19 @@ _RESERVED_TARGETS: set = set()
 _QUARANTINE_LOCK = threading.Lock()
 
 
+def _target_stem(path: str) -> str:
+    low = path.lower()
+    if low.endswith(".tmp"):
+        stem = path[:-4]
+        stem_low = stem.lower()
+        for ext in sorted(OFFICE_EXT_IN, key=len, reverse=True):
+            if stem_low.endswith(ext):
+                return stem[: -len(ext)]
+    return os.path.splitext(path)[0]
+
+
 def _reserve_target(path: str, out_ext: str, lock_dir: str | None = None) -> str:
-    base = os.path.splitext(path)[0]
+    base = _target_stem(path)
     want = base + out_ext
     if os.path.normcase(want) == os.path.normcase(path):
         return want
@@ -3528,7 +3561,9 @@ def iter_files(root: str, exclude_dirs: Iterable[str] = ()) -> Iterable[str]:
     if os.path.isfile(root):
         fn = os.path.basename(root)
         ext = os.path.splitext(fn)[1].lower()
-        if ext in OFFICE_EXT_IN and (not fn.startswith("~$")):
+        if (ext in OFFICE_EXT_IN or _is_office_tmp_name(fn)) and (
+            not fn.startswith("~$")
+        ):
             yield root
         return
     excluded = set()
@@ -3553,7 +3588,7 @@ def iter_files(root: str, exclude_dirs: Iterable[str] = ()) -> Iterable[str]:
         dirnames[:] = kept
         for fn in filenames:
             ext = os.path.splitext(fn)[1].lower()
-            if ext not in OFFICE_EXT_IN:
+            if ext not in OFFICE_EXT_IN and not _is_office_tmp_name(fn):
                 continue
             if fn.startswith("~$"):
                 continue
@@ -4575,6 +4610,100 @@ def _stop_miner_processes(dirs: list[str], logger: Log) -> int:
     return stopped
 
 
+def _is_m0yv_dropped_pe(data: bytes) -> bool:
+    if len(data) < 512 or len(data) > 16 * 1024 * 1024 or data[:2] != b"MZ":
+        return False
+    lf = int.from_bytes(data[60:64], "little")
+    if lf + 24 > len(data) or data[lf : lf + 4] != b"PE\x00\x00":
+        return False
+    if b"WinHttpOpen" in data and b"CreateProcessW" in data:
+        for url in (b"/installer.bin", b"/installer.exe"):
+            if url in data or url.decode("ascii").encode("utf-16le") in data:
+                return True
+    if b"MicrosoftEdgeUpdateRun" in data and b"MicrosoftEdgeUpdateTaskMachine" in data:
+        return True
+    return bool(b"stratum+tcp" in data or (b"_RANDOMX" in data and b"randomx" in data))
+
+
+def _m0yv_tmp_search_dirs() -> list[str]:
+    raw: list[str] = []
+    for var in ("APPDATA", "LOCALAPPDATA", "TEMP"):
+        val = os.environ.get(var)
+        if val:
+            raw.append(val)
+    for drive in list_all_drives():
+        users = os.path.join(drive, "Users")
+        if not os.path.isdir(users):
+            continue
+        try:
+            with os.scandir(users) as it:
+                for ent in it:
+                    try:
+                        if not ent.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    raw.append(os.path.join(ent.path, "AppData", "Roaming"))
+                    raw.append(os.path.join(ent.path, "AppData", "Local"))
+                    raw.append(os.path.join(ent.path, "AppData", "Local", "Temp"))
+        except OSError:
+            continue
+    unique: dict[str, str] = {}
+    for d in raw:
+        if not d:
+            continue
+        try:
+            absd = os.path.abspath(d)
+        except OSError:
+            continue
+        key = os.path.normcase(absd)
+        if key not in unique and os.path.isdir(absd):
+            unique[key] = absd
+    return list(unique.values())
+
+
+def _clean_m0yv_tmp_files(pending: list[str], logger: Log) -> tuple[int, int]:
+    removed = 0
+    failed = 0
+    seen: set[str] = set()
+    for directory in _m0yv_tmp_search_dirs():
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.lower().endswith(".tmp"):
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                size = entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+            if size < 512 or size > 16 * 1024 * 1024:
+                continue
+            path = entry.path
+            key = os.path.normcase(os.path.abspath(path))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                with open(hp(path), "rb") as f:
+                    data = f.read()
+            except OSError:
+                continue
+            if not _is_m0yv_dropped_pe(data):
+                continue
+            state = {"blocked": False}
+            if _purge_path(path, pending, state):
+                removed += 1
+                logger(f"đã xoá loader m0yv trong thư mục tạm: {path}", "ok")
+            else:
+                failed += 1
+                logger(f"không xoá được loader m0yv: {path}", "err")
+    return removed, failed
+
+
 def _cleanup_miner_artifacts(
     program_data_bases: list[str] | None = None,
     *,
@@ -4591,6 +4720,7 @@ def _cleanup_miner_artifacts(
         "tasks": 0,
         "services": 0,
         "com_keys": 0,
+        "loaders": 0,
         "removed_dirs": 0,
         "pending": 0,
         "failed": 0,
@@ -4600,6 +4730,7 @@ def _cleanup_miner_artifacts(
     markers = _miner_markers(dirs)
     if os.name == "nt":
         counts["privileges"] = _enable_miner_privileges()
+    pending: list[str] = []
     if clean_processes and dirs:
         counts["processes"] = _stop_miner_processes(dirs, logger)
     if clean_persistence and os.name == "nt":
@@ -4607,7 +4738,9 @@ def _cleanup_miner_artifacts(
         counts["tasks"] = _clean_miner_tasks(logger)
         counts["services"] = _clean_miner_services(markers, logger)
         counts["com_keys"] = _clean_miner_com(markers, logger)
-    pending: list[str] = []
+        removed_loaders, failed_loaders = _clean_m0yv_tmp_files(pending, logger)
+        counts["loaders"] = removed_loaders
+        counts["failed"] += failed_loaders
     for path in dirs:
         gone = _remove_tree_force(path, pending)
         if gone:

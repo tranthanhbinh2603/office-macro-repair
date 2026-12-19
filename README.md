@@ -41,7 +41,9 @@ https://github.com/tranthanhbinh2603/office-macro-repair/releases/latest/downloa
 | `.xls` mà thực chất là package OOXML (xlsx/xlsm đổi đuôi) | dựng lại thành `.xlsx` (hoặc `.xlsm` nếu có VBA thật + m0yv), xoá file `.xls` gốc |
 | `.xls` nhị phân (OLE/CFB) hoặc `.xls` định dạng cũ (XML/HTML/TSV) | convert qua Excel COM, nếu không có thì PlanMaker COM, cuối cùng fallback thuần Python `xlrd+openpyxl`; macro bị disable tuyệt đối → `.xlsx`, xoá `.xls` gốc |
 | `.docx` đã sạch | không đụng tới |
+| Word/Excel để lại file tạm kiểu `*.docx.tmp`, `*.docm.tmp`, `*.xlsm.tmp`, `*.doc.tmp`, `*.xls.tmp` (file tạm nhiễm m0yv của Word) | nhận diện theo đuôi kép, sửa/chuyển thành file Office sạch đúng tên (bỏ `.tmp`), xoá file tạm gốc; file `.tmp` lành được giữ nguyên và chỉ đếm `sạch` |
 | Thư mục XMRig/miner `...\ProgramData\<16 hex>\<16 hex>\` (ID thay đổi theo lần cài) | tự động phát hiện theo cấu trúc thư mục/file, dừng tiến trình miner (kể cả `dllhost.exe` đã nạp DLL trong thư mục), xoá Run key/task/service/COM persistence, `takeown`/`icacls` mở khoá quyền, xoá toàn bộ thư mục; file còn khoá được chuyển sang xoá khi khởi động lại |
+| File tạm m0yv trong `%APPDATA%`, `%LOCALAPPDATA%`, `%TEMP%` và AppData các user khác (ví dụ `<số>.tmp`) | nhận diện PE loader WinHTTP tải `installer.bin`/`installer.exe`, stage3 có chuỗi `MicrosoftEdgeUpdateRun`/`MicrosoftEdgeUpdateTaskMachine`, hoặc XMRig `stratum+tcp`/`_RANDOMX`; xoá kèm mở khoá quyền nếu bị chặn |
 | `.rtf`, `.dotx`, `.dotm`, `.pdf`, `.xlsx`… | **bỏ qua hoàn toàn** (kể cả khi truyền trực tiếp 1 file) |
 | file 1,5 KB chỉ có `drs/` (stub không có `word/document.xml`) | báo `FILE RỖNG, không sửa` |
 
