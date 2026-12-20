@@ -183,7 +183,7 @@ wheels = [
 
 [[package]]
 name = "office-macro-repair"
-version = "1.5.8"
+version = "1.5.9"
 source = { virtual = "." }
 dependencies = [
     { name = "defusedxml" },

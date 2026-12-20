@@ -296,6 +296,8 @@ jobs:
             - `.doc`/`.xls` nhị phân (hoặc `.xls` định dạng cũ) → convert qua Word/Excel/TextMaker/PlanMaker COM nếu có, fallback thuần Python (doc2docx / xlrd+openpyxl) khi WinPE không có Office, macro bị disable tuyệt đối; `.doc`/`.xls` thực chất là OOXML → dựng lại đúng `.docx`/`.xlsx` (hoặc `.xlsm` nếu có VBA thật + m0yv)
             - Fallback `doc2docx` chịu được file `.doc` thực tế bị WPS/Word cũ ghi lỗi chuẩn: thiếu entry FAT, footnote/endnote thiếu bảng PLC, shape trùng id, cell margin > 22 inch, horizontal scale ngoài [1, 600]%, column spacing tham chiếu cột không tồn tại
             - File 0 byte, file biến mất giữa lúc quét và thư mục `$RECYCLE.BIN`/`System Volume Information` được bỏ qua (đếm vào `bỏ qua`), không còn tính là lỗi
+            - File `.doc`/`.xls` nhị phân OLE có blob m0yv trong `MsoDataStore/*/Item` được nhận diện là m0yv (cảnh báo rõ trong log/quét) trước khi convert sang `.docx`/`.xlsx`
+            - Bắt thêm loader m0yv de_payload/UmInstLoader đã bị che chuỗi (không còn `/installer.exe` plaintext) dựa trên chuỗi import WinHTTP + CreateProcessW/GetTempPathW/WriteFile, và loader/stage `*.stage.exe` trong `%TEMP%`/`C:\Windows\Temp`
             - `.rtf`, `.dotx`, `.dotm`, `.pdf`, `.xlsx`… → bỏ qua
             - File tạm Office `*.docx.tmp`/`*.docm.tmp`/`*.xlsm.tmp`/`*.doc.tmp`/`*.xls.tmp` → quét và sửa như file Office tương ứng (bỏ `.tmp` khi đặt tên file sạch)
             - Thư mục XMRig/miner `ProgramData\<16 hex>\<16 hex>` và file tạm loader/miner m0yv trong AppData/Temp → tự động dừng tiến trình, gỡ persistence, mở khoá quyền và xoá

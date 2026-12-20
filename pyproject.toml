@@ -1,6 +1,6 @@
 [project]
 name = "office-macro-repair"
-version = "1.5.8"
+version = "1.5.9"
 description = "Scan folders or drives and repair m0yv macro-infected Office files in place"
 requires-python = ">=3.14,<3.15"
 dependencies = [

@@ -31,7 +31,7 @@ try:
 except Exception:
     _olefile = None
 APP_NAME = "Office Macro Repair"
-APP_VERSION = "1.5.8"
+APP_VERSION = "1.5.9"
 CT_DOCX = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
 )
@@ -168,18 +168,55 @@ def _local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+def _is_m0yv_xml_blob(data: bytes) -> bool:
+    body = data
+    if body.startswith(b"\xef\xbb\xbf"):
+        body = body[3:]
+    body = body.rstrip(b"\x00\r\n\t ")
+    if RE_M0YV_XML_PAYLOAD.match(body):
+        return True
+    return bool(RE_PCPP.search(body[:4096]) and len(body) >= 65536)
+
+
 def _is_m0yv_customxml(name: str, data: bytes) -> bool:
     low = name.replace("\\", "/").lower()
     if not (low.startswith(("customxml/", "xl/customxml/"))):
         return False
     if not low.endswith(".xml"):
         return False
-    body = data
-    if body.startswith(b"\xef\xbb\xbf"):
-        body = body[3:]
-    if RE_M0YV_XML_PAYLOAD.match(body):
-        return True
-    return bool(RE_PCPP.search(body[:4096]) and len(body) >= 65536)
+    return _is_m0yv_xml_blob(data)
+
+
+def _ole_m0yv_payloads(path: str) -> list[str]:
+    if _olefile is None:
+        return []
+    try:
+        with open(hp(path), "rb") as f:
+            data = f.read()
+        ole = _olefile.OleFileIO(io.BytesIO(data))
+    except Exception:
+        return []
+    parts: list[str] = []
+    try:
+        for entry in ole.listdir():
+            if len(entry) < 2:
+                continue
+            if entry[0].lower() != "msodatastore" or entry[-1].lower() != "item":
+                continue
+            try:
+                blob = ole.openstream(entry).read()
+            except Exception:
+                continue
+            if _is_m0yv_xml_blob(blob):
+                parts.append("/".join(entry))
+    except Exception:
+        pass
+    finally:
+        try:
+            ole.close()
+        except Exception:
+            pass
+    return parts
 
 
 def _is_m0yv_customui(name: str, data: bytes, loader_names: Iterable[str]) -> bool:
@@ -1023,20 +1060,43 @@ def inspect(path: str) -> Finding:
             data = f.read(16384)
         if _ole_kind(data) == "encrypted":
             return Finding(path, "encrypted", ["OLE/CFB mã hoá bằng mật khẩu"], ext)
+        ole_payloads = _ole_m0yv_payloads(path) if eff_ext in (".doc", ".xls") else []
         if eff_ext == ".xls":
+            ole_reasons = [
+                ".xls nhị phân (OLE/CFB) -> convert qua Excel, macro bị disable"
+            ]
+            if ole_payloads:
+                ole_reasons.append(
+                    "OLE MsoDataStore payload m0yv: " + ", ".join(ole_payloads)
+                )
             return Finding(
                 path,
                 "legacy",
-                [".xls nhị phân (OLE/CFB) -> convert qua Excel, macro bị disable"],
+                ole_reasons,
                 ext,
                 "excel",
                 "xl/workbook.xml",
+                None,
+                bool(ole_payloads),
+                False,
+                ole_payloads,
+            )
+        ole_reasons = [".doc nhị phân (OLE/CFB) -> convert qua Word, macro bị disable"]
+        if ole_payloads:
+            ole_reasons.append(
+                "OLE MsoDataStore payload m0yv: " + ", ".join(ole_payloads)
             )
         return Finding(
             path,
             "legacy",
-            [".doc nhị phân (OLE/CFB) -> convert qua Word, macro bị disable"],
+            ole_reasons,
             ext,
+            "word",
+            "word/document.xml",
+            None,
+            bool(ole_payloads),
+            False,
+            ole_payloads,
         )
     if head[:4] != b"PK\x03\x04":
         if eff_ext == ".xls":
@@ -3562,10 +3622,18 @@ def process_file(
                     raw = fh.read()
                 if raw[:4] == b"PK\x03\x04":
                     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                        if any(
-                            n.lower().startswith(DROP_PART_PREFIX)
-                            for n in zf.namelist()
-                        ):
+                        names = zf.namelist()
+                        needs_clean = any(
+                            n.lower().startswith(DROP_PART_PREFIX) for n in names
+                        )
+                        if not needs_clean:
+                            needs_clean = any(
+                                n.lower().startswith(("customxml/", "xl/customxml/"))
+                                and n.lower().endswith(".xml")
+                                and _is_m0yv_customxml(n, zf.read(n))
+                                for n in names
+                            )
+                        if needs_clean:
                             st = BuildStats()
                             _write_atomic(
                                 tmp_dst,
@@ -4781,6 +4849,39 @@ def _stop_miner_processes(dirs: list[str], logger: Log) -> int:
     return stopped
 
 
+def _is_m0yv_stage_pe(data: bytes) -> bool:
+    if len(data) < 3_500_000 or len(data) > 5_000_000 or data[:2] != b"MZ":
+        return False
+    lf = int.from_bytes(data[60:64], "little")
+    if lf + 24 > len(data) or data[lf : lf + 4] != b"PE\x00\x00":
+        return False
+    if int.from_bytes(data[lf + 4 : lf + 6], "little") != 0x8664:
+        return False
+    nsec = int.from_bytes(data[lf + 6 : lf + 8], "little")
+    if nsec != 5:
+        return False
+    opt_size = int.from_bytes(data[lf + 20 : lf + 22], "little")
+    st = lf + 24 + opt_size
+    if st + nsec * 40 > len(data):
+        return False
+    names = []
+    rdata_v = 0
+    rdata_r = 0
+    for i in range(nsec):
+        p = st + i * 40
+        nm = data[p : p + 8].split(b"\x00", 1)[0]
+        vsize, _va, rsize = struct.unpack_from("<III", data, p + 8)
+        names.append(nm)
+        if nm == b".rdata":
+            rdata_v = vsize
+            rdata_r = rsize
+    return (
+        names == [b".text", b".rdata", b".data", b".pdata", b".rsrc"]
+        and rdata_v >= 3_500_000
+        and rdata_r >= 3_500_000
+    )
+
+
 def _is_m0yv_dropped_pe(data: bytes) -> bool:
     if len(data) < 512 or len(data) > 16 * 1024 * 1024 or data[:2] != b"MZ":
         return False
@@ -4791,7 +4892,34 @@ def _is_m0yv_dropped_pe(data: bytes) -> bool:
         for url in (b"/installer.bin", b"/installer.exe"):
             if url in data or url.decode("ascii").encode("utf-16le") in data:
                 return True
+        if (
+            len(data) <= 64 * 1024
+            and all(
+                tok in data
+                for tok in (
+                    b"WinHttpConnect",
+                    b"WinHttpOpenRequest",
+                    b"WinHttpSendRequest",
+                    b"WinHttpReceiveResponse",
+                    b"WinHttpReadData",
+                    b"GetTempPathW",
+                    b"CreateFileW",
+                    b"WriteFile",
+                )
+            )
+            and any(
+                tok in data
+                for tok in (
+                    b"WinHttpCrackUrl",
+                    b"WinHttpSetOption",
+                    b"GetCommandLineW",
+                )
+            )
+        ):
+            return True
     if b"MicrosoftEdgeUpdateRun" in data and b"MicrosoftEdgeUpdateTaskMachine" in data:
+        return True
+    if _is_m0yv_stage_pe(data):
         return True
     return bool(b"stratum+tcp" in data or (b"_RANDOMX" in data and b"randomx" in data))
 
@@ -4802,6 +4930,9 @@ def _m0yv_tmp_search_dirs() -> list[str]:
         val = os.environ.get(var)
         if val:
             raw.append(val)
+    sysroot = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR")
+    if sysroot:
+        raw.append(os.path.join(sysroot, "Temp"))
     for drive in list_all_drives():
         users = os.path.join(drive, "Users")
         if not os.path.isdir(users):
@@ -4843,7 +4974,8 @@ def _clean_m0yv_tmp_files(pending: list[str], logger: Log) -> tuple[int, int]:
         except OSError:
             continue
         for entry in entries:
-            if not entry.name.lower().endswith(".tmp"):
+            low_name = entry.name.lower()
+            if not low_name.endswith((".tmp", ".stage.exe")):
                 continue
             try:
                 if not entry.is_file(follow_symlinks=False):
