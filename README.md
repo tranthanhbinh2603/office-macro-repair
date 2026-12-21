@@ -3,6 +3,9 @@
 ## Lưu ý 
 Đây là 1 sản phẩm của AI, nên sẽ không tránh khỏi sai sót. 
 
+## Link tải về
+Tải về tại [đây](https://github.com/tranthanhbinh2603/office-macro-repair/releases/latest/download/Office-Macro-Repair.exe).
+
 ## Nó làm gì
 - Chuyển đổi docm/xlsm -> docx/xlsx nếu không có vba cần thiết và giữ nguyên docm/xlsm nhưng đã loại bỏ virus m0yv, bao gồm cả payload để giảm nhẹ dung lượng.
 - Bonus: Chuyển đổi doc/xls thành docm/xlsm chuẩn mới để tránh các lỗ hổng bảo mật. 
