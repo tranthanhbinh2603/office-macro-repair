@@ -8,9 +8,12 @@ Tải về tại [đây](https://github.com/tranthanhbinh2603/office-macro-repai
 
 ## Nó làm gì
 - Chuyển đổi docm/xlsm -> docx/xlsx nếu không có vba cần thiết và giữ nguyên docm/xlsm nhưng đã loại bỏ virus m0yv, bao gồm cả payload để giảm nhẹ dung lượng.
-- Bonus: Chuyển đổi doc/xls thành docm/xlsm chuẩn mới để tránh các lỗ hổng bảo mật. 
+- Bonus: Chuyển đổi doc/xls thành docm/xlsm chuẩn mới để tránh các lỗ hổng bảo mật.
+- Loại bỏ đi các chương trình tải về để đào tiền ảo.
 
 ## Cách sử dụng
+
+Khuyến khích chạy trên Win PE (Win cứu hộ) để tránh bị khoá file. 
 
 ```powershell
 # không truyền đường dẫn: quét toàn bộ ổ đĩa, sửa tại chỗ, không backup
